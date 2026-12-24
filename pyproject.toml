@@ -1,0 +1,27 @@
+[project]
+name = "twopm-silicon"
+version = "1.0.0"
+description = "Two-Part Medical Expenditure Models (Survey-Weighted Logit + Gamma-Log GLM, Continuous & Discrete AMEs, Modified Park & Pregibon Link Diagnostics, and Stratified-PSU Rao-Wu Bootstrap) in Raw Apple Silicon ARM64+NEON Machine Code"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "statsmodels>=0.14",
+    "pandas>=2.2",
+    "matplotlib>=3.9",
+    "pillow>=10.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP"]
+ignore = ["E501"]

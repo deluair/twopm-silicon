@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:55:03Z",
+  "source": {
+    "name": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
+    "url": "https://meps.ahrq.gov/mepsweb/data_files/pufs/h256/h256dta.zip",
+    "dta_member": "h256.dta",
+    "n_raw_persons": 19140,
+    "n_zero_weight_dropped": 457,
+    "n_positive_weight_all_ages": 18683,
+    "n_positive_weight_adults_18plus": 15126,
+    "n_codebook_missing_dropped": 155,
+    "n_analysis_sample": 14971,
+    "n_positive_spending": 13085,
+    "n_zero_spending": 1886,
+    "n_strata": 105,
+    "n_psus": 264,
+    "min_psus_per_stratum": 2,
+    "max_psus_per_stratum": 5,
+    "weighted_adult_population": 263939357.75,
+    "weighted_mean_totexp_usd": 9691.4294,
+    "weighted_positive_spend_rate": 0.85452,
+    "weighted_conditional_mean_usd": 11341.3682,
+    "covariates": [
+      "intercept",
+      "age_10",
+      "female",
+      "ins_public",
+      "ins_uninsured",
+      "pov_poor_near",
+      "pov_low",
+      "health_good",
+      "health_fair_poor",
+      "diabetes",
+      "hypertension",
+      "chd"
+    ],
+    "binary_mask": 4092
+  },
+  "files": {
+    "data/meps_2024_twopm.csv": {
+      "bytes": 1323656,
+      "sha256": "03a57dcc4e43c4a825b3a9812f51a82f67b8511b1f7cf62a6cef8269ceb79b50"
+    },
+    "data/raw/h256dta.zip": {
+      "bytes": 5793875,
+      "sha256": "81a14caebc57fe3eb71b0e47bea7c113091d756e09c4c1b95c74e309da78aca5"
+    }
+  }
+}
