@@ -3,10 +3,11 @@
  * Compiled with: clang -O3 -mcpu=native -Wall -Wextra -Werror
  *
  * Uses explicit 128-bit FP64 ARM NEON intrinsics (<arm_neon.h>) for:
- *   - Branch-free Cody-Waite + degree-12 Horner exp_2d
- *   - Branch-free sqrt(1/2)-centered degree-19 odd-Taylor ln_2d
+ *   - Branch-free Cody-Waite + degree-12 Horner exp_2d (clamped to [-700, 700])
+ *   - Branch-free subnormal-safe (2^54 scaling) sqrt(1/2)-centered degree-19 odd-Taylor ln_2d
  *   - 4-column-blocked NEON fmla.2d weighted X^T W X Fisher matrix accumulation
- *   - Vectorized Logit IRLS, Gamma-Log IRLS, Park/Pregibon diagnostics, AMEs & Rao-Wu B=500 bootstrap
+ *   - Vectorized Logit IRLS, Gamma-Log IRLS, vectorized Park/Pregibon diagnostics,
+ *     mutually-exclusive categorical AMEs & Stratified-PSU Rao-Wu B=500 bootstrap
  */
 
 #include <arm_neon.h>
@@ -21,8 +22,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MAGIC_IN      0x31304E494D505754ULL /* "TWPMIN01" */
-#define MAGIC_OUT     0x3130544F4D505754ULL /* "TWPMOT01" */
+#define MAGIC_IN      0x32304E494D505754ULL /* "TWPMIN02" */
+#define MAGIC_OUT     0x3230544F4D505754ULL /* "TWPMOT02" */
 #define MAGIC_MATH_IN 0x3148544D4D505754ULL /* "TWPMMTH1" */
 #define MAGIC_MATH_OT 0x314F544D4D505754ULL /* "TWPMMTO1" */
 
@@ -31,6 +32,7 @@
 #define H_MAX 10000ULL
 #define G_MAX 50000ULL
 #define B_MAX 5000ULL
+#define MAX_INPUT_BYTES (256ULL * 1024ULL * 1024ULL)
 
 static inline uint64_t read_cntfrq(void) {
     uint64_t v;
@@ -93,16 +95,23 @@ static inline float64x2_t neon_exp_2d(float64x2_t x) {
     return vmulq_f64(p, vreinterpretq_f64_s64(pow2_bits));
 }
 
-/* Branch-free 2xFP64 NEON ln(x) matching silicon/math_neon.py bit-for-bit */
+/* Branch-free subnormal-safe 2xFP64 NEON ln(x) matching silicon/math_neon.py bit-for-bit */
 static inline float64x2_t neon_ln_2d(float64x2_t x) {
+    const float64x2_t dbl_min = vreinterpretq_f64_u64(vdupq_n_u64(0x0010000000000000ULL));
+    const float64x2_t pow2_54 = vdupq_n_f64(18014398509481984.0);
+    const int64x2_t sub_k = vdupq_n_s64(-54);
+    const int64x2_t zero_i = vdupq_n_s64(0);
     const uint64x2_t magic = vdupq_n_u64(0x3FE6A09E667F3BCDULL);
     const uint64x2_t mask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t ln2_hi = vreinterpretq_f64_u64(vdupq_n_u64(0x3FE62E42FEFA3800ULL));
     const float64x2_t ln2_lo = vdupq_n_f64(5.497923018708371e-14);
 
+    uint64x2_t is_sub = vcgtq_f64(dbl_min, x);
+    x = vmulq_f64(x, vbslq_f64(is_sub, pow2_54, one));
+
     uint64x2_t u = vsubq_u64(vreinterpretq_u64_f64(x), magic);
-    int64x2_t k = vshrq_n_s64(vreinterpretq_s64_u64(u), 52);
+    int64x2_t k = vaddq_s64(vshrq_n_s64(vreinterpretq_s64_u64(u), 52), vbslq_s64(is_sub, sub_k, zero_i));
     float64x2_t m = vreinterpretq_f64_u64(vaddq_u64(vandq_u64(u, mask), magic));
 
     float64x2_t z = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
@@ -126,9 +135,9 @@ static inline float64x2_t neon_ln_2d(float64x2_t x) {
     return res;
 }
 
-static int open_and_mmap_ro(const char *path, size_t min_size,
-                            const uint8_t **out_ptr, size_t *out_sz,
-                            dev_t *out_dev, ino_t *out_ino) {
+static int open_and_read_private(const char *path, size_t min_size,
+                                 const uint8_t **out_ptr, size_t *out_sz,
+                                 dev_t *out_dev, ino_t *out_ino) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 2;
     struct stat st;
@@ -140,10 +149,30 @@ static int open_and_mmap_ro(const char *path, size_t min_size,
         close(fd);
         return 2;
     }
+    if ((uint64_t)st.st_size > MAX_INPUT_BYTES) {
+        close(fd);
+        return 6;
+    }
     size_t sz = (size_t)st.st_size;
-    void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    size_t alloc_sz = (sz + 16383U) & ~16383U;
+    void *p = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        return 6;
+    }
+    uint8_t *cur = (uint8_t *)p;
+    size_t rem = sz;
+    while (rem > 0) {
+        ssize_t r = read(fd, cur, rem);
+        if (r <= 0) {
+            munmap(p, alloc_sz);
+            close(fd);
+            return 2;
+        }
+        cur += (size_t)r;
+        rem -= (size_t)r;
+    }
     close(fd);
-    if (p == MAP_FAILED) return 2;
     *out_ptr = (const uint8_t *)p;
     *out_sz = sz;
     *out_dev = st.st_dev;
@@ -179,7 +208,7 @@ static int write_file_no_alias(const char *out_path, const void *buf, size_t len
         cur += (size_t)w;
         rem -= (size_t)w;
     }
-    close(fd);
+    if (close(fd) != 0) return 5;
     return 0;
 }
 
@@ -284,7 +313,6 @@ static void build_weighted_xtx_neon(const double *X_col, const double *wt, doubl
     }
 }
 
-/* 4-column-blocked NEON .2d eta = X * beta */
 static void compute_eta_neon(const double *X_col, size_t N_even, size_t stride, size_t P,
                              const double *beta, double *eta_buf) {
     size_t p = 0;
@@ -331,7 +359,6 @@ static void compute_eta_neon(const double *X_col, size_t N_even, size_t stride, 
     }
 }
 
-/* 4-column-blocked NEON .2d gradient g = X^T r */
 static void compute_grad_neon(const double *X_col, const double *r_buf, size_t N_even,
                               size_t stride, size_t P, double *g) {
     size_t p = 0;
@@ -362,7 +389,6 @@ static void compute_grad_neon(const double *X_col, const double *r_buf, size_t N
     }
 }
 
-/* Fused Logit LL + p_buf evaluation: computes BOTH ll AND p = 1/(1+exp(-eta)) in ONE exp_2d pass! */
 static int eval_logit_ll_and_p_neon(const double *X_col, const double *d, const double *w,
                                     size_t N_even, size_t stride, size_t P, const double *beta,
                                     double *eta_buf, double *p_buf, double *ll_out) {
@@ -378,7 +404,6 @@ static int eval_logit_ll_and_p_neon(const double *X_col, const double *d, const 
         bad = vorrq_u64(bad, vcgtq_f64(a, lim));
         float64x2_t e = neon_exp_2d(vnegq_f64(a));
         float64x2_t denom = vaddq_f64(one, e);
-        /* p = (eta >= 0) ? (1 / (1 + e)) : (e / (1 + e)) */
         uint64x2_t ge0 = vcgeq_f64(eta, zero);
         float64x2_t num = vbslq_f64(ge0, one, e);
         vst1q_f64(p_buf + i, vdivq_f64(num, denom));
@@ -400,7 +425,6 @@ static int fit_logit_irls_neon(const double *X_col, const double *d, const doubl
                                double *beta, double *eta_buf, double *v_buf, double *r_buf,
                                double *vx_tmp, double *ll_out, uint64_t *iters_out) {
     double cur_ll = 0.0;
-    /* Store p directly in v_buf on initial evaluation (zero redundant exp_2d!) */
     if (!eval_logit_ll_and_p_neon(X_col, d, w, N_even, stride, P, beta, eta_buf, v_buf, &cur_ll)) return 0;
 
     const float64x2_t one = vdupq_n_f64(1.0);
@@ -453,7 +477,6 @@ static int fit_logit_irls_neon(const double *X_col, const double *d, const doubl
     return 0;
 }
 
-/* Fused zero-division Gamma-Log deviance + score residual r_buf = w_pos * (y * exp(-eta) - 1) */
 static int eval_gamma_dev_and_r_neon(const double *X_col, const double *y, const double *ln_y,
                                      const double *w_pos, size_t N_even, size_t stride, size_t P,
                                      const double *beta, double *eta_buf, double *r_buf, double *dev_out) {
@@ -496,7 +519,7 @@ static int fit_gamma_log_irls_neon(const double *X_col, const double *y, const d
     }
 
     double g[P_MAX], step[P_MAX], cand[P_MAX];
-    for (uint64_t it = 1; it <= 50; it++) {
+    for (uint64_t it = 1; it <= 150; it++) {
         compute_grad_neon(X_col, r_buf, N_even, stride, P, g);
         cholesky_solve(L, g, step, P);
 
@@ -535,11 +558,88 @@ static int fit_gamma_log_irls_neon(const double *X_col, const double *y, const d
     return 0;
 }
 
-/* Single-division NEON .2d AME kernel (precomputes q, mu, ey = mu/(1+q) once) */
+/* Vectorized NEON .2d Manning-Mullahy Modified Park Test (zero scalar libm log calls!) */
+static int compute_park_neon(const double *w_pos, const double *y, const double *mu2,
+                             const double *eta2, double *zy_buf, size_t N_even, int need_se,
+                             double *alpha_out, double *lambda_out, double *se_out) {
+    const float64x2_t zero = vdupq_n_f64(0.0);
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t v_sw = zero, v_sx = zero, v_sy = zero, v_sxx = zero, v_sxy = zero, v_nok = zero;
+
+    for (size_t i = 0; i < N_even; i += 2) {
+        float64x2_t wp = vld1q_f64(w_pos + i);
+        float64x2_t yi = vld1q_f64(y + i);
+        float64x2_t mi = vld1q_f64(mu2 + i);
+        float64x2_t zx = vld1q_f64(eta2 + i);
+        float64x2_t diff = vsubq_f64(yi, mi);
+        float64x2_t r2 = vmulq_f64(diff, diff);
+        uint64x2_t ok = vandq_u64(vcgtq_f64(wp, zero), vcgtq_f64(r2, zero));
+        float64x2_t zy = neon_ln_2d(vbslq_f64(ok, r2, one));
+        vst1q_f64(zy_buf + i, zy);
+        float64x2_t zw = vbslq_f64(ok, wp, zero);
+        v_sw = vaddq_f64(v_sw, zw);
+        v_nok = vaddq_f64(v_nok, vbslq_f64(ok, one, zero));
+        v_sx = vfmaq_f64(v_sx, zw, zx);
+        v_sy = vfmaq_f64(v_sy, zw, zy);
+        float64x2_t zw_zx = vmulq_f64(zw, zx);
+        v_sxx = vfmaq_f64(v_sxx, zw_zx, zx);
+        v_sxy = vfmaq_f64(v_sxy, zw_zx, zy);
+    }
+
+    double sw = vaddvq_f64(v_sw);
+    double sx = vaddvq_f64(v_sx);
+    double sy = vaddvq_f64(v_sy);
+    double sxx = vaddvq_f64(v_sxx);
+    double sxy = vaddvq_f64(v_sxy);
+    double n_ok = vaddvq_f64(v_nok);
+    if (!(sw > 0.0)) return 0;
+    double xbar = sx / sw;
+    double ybar = sy / sw;
+    double sxx_c = sxx - sw * xbar * xbar;
+    double sxy_c = sxy - sw * xbar * ybar;
+    if (!is_finite_f64(sxx_c) || !(sxx_c > 0.0)) return 0;
+    double lam = sxy_c / sxx_c;
+    double alp = ybar - lam * xbar;
+    if (!is_finite_f64(lam) || !is_finite_f64(alp)) return 0;
+    *alpha_out = alp;
+    *lambda_out = lam;
+    if (!need_se) {
+        *se_out = 0.0;
+        return 1;
+    }
+    if (!(n_ok >= 3.0)) return 0;
+
+    float64x2_t v_alp = vdupq_n_f64(alp);
+    float64x2_t v_lam = vdupq_n_f64(lam);
+    float64x2_t v_rss = zero;
+    for (size_t i = 0; i < N_even; i += 2) {
+        float64x2_t wp = vld1q_f64(w_pos + i);
+        float64x2_t yi = vld1q_f64(y + i);
+        float64x2_t mi = vld1q_f64(mu2 + i);
+        float64x2_t zx = vld1q_f64(eta2 + i);
+        float64x2_t zy = vld1q_f64(zy_buf + i);
+        float64x2_t diff = vsubq_f64(yi, mi);
+        float64x2_t r2 = vmulq_f64(diff, diff);
+        uint64x2_t ok = vandq_u64(vcgtq_f64(wp, zero), vcgtq_f64(r2, zero));
+        float64x2_t zw = vbslq_f64(ok, wp, zero);
+        float64x2_t e = vsubq_f64(zy, vfmaq_f64(v_alp, v_lam, zx));
+        v_rss = vfmaq_f64(v_rss, zw, vmulq_f64(e, e));
+    }
+    double rss = vaddvq_f64(v_rss);
+    if (!is_finite_f64(rss) || rss < 0.0) return 0;
+    double se = sqrt((rss / (n_ok - 2.0)) / sxx_c);
+    if (!is_finite_f64(se)) return 0;
+    *se_out = se;
+    return 1;
+}
+
+/* Vectorized NEON .2d AME kernel supporting continuous, standalone binary, and mutually exclusive categorical groups */
 static void compute_ames_neon(const double *X_col, const double *w, size_t N_even, size_t stride,
-                              size_t P, uint64_t bin_mask, const double *beta1, const double *beta2,
-                              const double *eta1, const double *eta2, double *q_buf, double *mu_buf,
-                              double *ey_buf, double *ame_out) {
+                              size_t P, uint64_t bin_mask, const uint8_t *cat_group,
+                              const double *beta1, const double *beta2,
+                              const double *eta1, const double *eta2,
+                              double *q_buf, double *mu_buf, double *ey_buf,
+                              double *ref_buf_3n, double *ame_out) {
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t half = vdupq_n_f64(0.5);
     float64x2_t w_tot_v = vdupq_n_f64(0.0);
@@ -558,16 +658,36 @@ static void compute_ames_neon(const double *X_col, const double *w, size_t N_eve
     double w_tot = vaddvq_f64(w_tot_v);
     ame_out[0] = vaddvq_f64(ey_v) / w_tot;
 
+    uint64_t done_groups = 0;
+    double *q_ref = ref_buf_3n;
+    double *mu_ref = ref_buf_3n + stride;
+    double *ey_ref = ref_buf_3n + 2 * stride;
+
     for (size_t k = 1; k < P; k++) {
-        const double *xk = X_col + k * stride;
-        double b1k = beta1[k];
-        double b2k = beta2[k];
-        float64x2_t acc = vdupq_n_f64(0.0);
-        if ((bin_mask >> k) & 1ULL) {
-            float64x2_t eb1_pos = vdupq_n_f64(exp(b1k));
-            float64x2_t eb1_neg = vdupq_n_f64(exp(-b1k));
-            float64x2_t eb2_pos = vdupq_n_f64(exp(b2k));
-            float64x2_t eb2_neg = vdupq_n_f64(exp(-b2k));
+        if (!((bin_mask >> k) & 1ULL)) {
+            float64x2_t vb1 = vdupq_n_f64(beta1[k]);
+            float64x2_t vb2 = vdupq_n_f64(beta2[k]);
+            float64x2_t acc = vdupq_n_f64(0.0);
+            for (size_t i = 0; i < N_even; i += 2) {
+                float64x2_t wi = vld1q_f64(w + i);
+                float64x2_t qi = vld1q_f64(q_buf + i);
+                float64x2_t eyi = vld1q_f64(ey_buf + i);
+                float64x2_t om_p = vdivq_f64(qi, vaddq_f64(one, qi));
+                float64x2_t me = vmulq_f64(eyi, vfmaq_f64(vb2, om_p, vb1));
+                acc = vfmaq_f64(acc, wi, me);
+            }
+            ame_out[k] = vaddvq_f64(acc) / w_tot;
+            continue;
+        }
+
+        uint8_t g = cat_group[k];
+        if (g == 0) {
+            const double *xk = X_col + k * stride;
+            float64x2_t eb1_pos = neon_exp_2d(vdupq_n_f64(beta1[k]));
+            float64x2_t eb1_neg = neon_exp_2d(vdupq_n_f64(-beta1[k]));
+            float64x2_t eb2_pos = neon_exp_2d(vdupq_n_f64(beta2[k]));
+            float64x2_t eb2_neg = neon_exp_2d(vdupq_n_f64(-beta2[k]));
+            float64x2_t acc = vdupq_n_f64(0.0);
             for (size_t i = 0; i < N_even; i += 2) {
                 float64x2_t wi = vld1q_f64(w + i);
                 float64x2_t qi = vld1q_f64(q_buf + i);
@@ -581,20 +701,46 @@ static void compute_ames_neon(const double *X_col, const double *w, size_t N_eve
                 float64x2_t diff = vbslq_f64(is1, vsubq_f64(eyi, ey_alt), vsubq_f64(ey_alt, eyi));
                 acc = vfmaq_f64(acc, wi, diff);
             }
+            ame_out[k] = vaddvq_f64(acc) / w_tot;
         } else {
-            float64x2_t vb1 = vdupq_n_f64(b1k);
-            float64x2_t vb2 = vdupq_n_f64(b2k);
+            if ((done_groups >> g) & 1ULL) continue;
+            done_groups |= (1ULL << g);
+
+            memcpy(q_ref, q_buf, N_even * sizeof(double));
+            memcpy(mu_ref, mu_buf, N_even * sizeof(double));
+            for (size_t j = k; j < P; j++) {
+                if (cat_group[j] != g) continue;
+                const double *xj = X_col + j * stride;
+                float64x2_t eb1_pos = neon_exp_2d(vdupq_n_f64(beta1[j]));
+                float64x2_t eb2_neg = neon_exp_2d(vdupq_n_f64(-beta2[j]));
+                for (size_t i = 0; i < N_even; i += 2) {
+                    uint64x2_t is1 = vcgtq_f64(vld1q_f64(xj + i), half);
+                    float64x2_t qr = vld1q_f64(q_ref + i);
+                    float64x2_t mr = vld1q_f64(mu_ref + i);
+                    vst1q_f64(q_ref + i, vbslq_f64(is1, vmulq_f64(qr, eb1_pos), qr));
+                    vst1q_f64(mu_ref + i, vbslq_f64(is1, vmulq_f64(mr, eb2_neg), mr));
+                }
+            }
             for (size_t i = 0; i < N_even; i += 2) {
-                float64x2_t wi = vld1q_f64(w + i);
-                float64x2_t qi = vld1q_f64(q_buf + i);
-                float64x2_t eyi = vld1q_f64(ey_buf + i);
-                /* (1 - p) = q / (1 + q) */
-                float64x2_t om_p = vdivq_f64(qi, vaddq_f64(one, qi));
-                float64x2_t me = vmulq_f64(eyi, vfmaq_f64(vb2, om_p, vb1));
-                acc = vfmaq_f64(acc, wi, me);
+                float64x2_t qr = vld1q_f64(q_ref + i);
+                float64x2_t mr = vld1q_f64(mu_ref + i);
+                vst1q_f64(ey_ref + i, vdivq_f64(mr, vaddq_f64(one, qr)));
+            }
+            for (size_t j = k; j < P; j++) {
+                if (cat_group[j] != g) continue;
+                float64x2_t eb1_neg = neon_exp_2d(vdupq_n_f64(-beta1[j]));
+                float64x2_t eb2_pos = neon_exp_2d(vdupq_n_f64(beta2[j]));
+                float64x2_t acc = vdupq_n_f64(0.0);
+                for (size_t i = 0; i < N_even; i += 2) {
+                    float64x2_t wi = vld1q_f64(w + i);
+                    float64x2_t qj = vmulq_f64(vld1q_f64(q_ref + i), eb1_neg);
+                    float64x2_t mj = vmulq_f64(vld1q_f64(mu_ref + i), eb2_pos);
+                    float64x2_t ey_j = vdivq_f64(mj, vaddq_f64(one, qj));
+                    acc = vfmaq_f64(acc, wi, vsubq_f64(ey_j, vld1q_f64(ey_ref + i)));
+                }
+                ame_out[j] = vaddvq_f64(acc) / w_tot;
             }
         }
-        ame_out[k] = vaddvq_f64(acc) / w_tot;
     }
 }
 
@@ -657,7 +803,7 @@ static int run_test_math(const char *in_path, const char *out_path) {
     size_t sz = 0;
     dev_t in_dev = 0;
     ino_t in_ino = 0;
-    int rc = open_and_mmap_ro(in_path, 16, &raw, &sz, &in_dev, &in_ino);
+    int rc = open_and_read_private(in_path, 16, &raw, &sz, &in_dev, &in_ino);
     if (rc != 0) return rc;
     uint64_t magic, M;
     memcpy(&magic, raw, 8);
@@ -683,6 +829,12 @@ static int run_test_math(const char *in_path, const char *out_path) {
         vst1q_f64(e_out + i, neon_exp_2d(vld1q_f64(e_in + i)));
         vst1q_f64(l_out + i, neon_ln_2d(vld1q_f64(l_in + i)));
     }
+    for (size_t i = 0; i < M; i++) {
+        if (!is_finite_f64(e_out[i]) || !is_finite_f64(l_out[i])) {
+            free(out);
+            return 8;
+        }
+    }
     rc = write_file_no_alias(out_path, out, 16 + M * 16, in_dev, in_ino);
     free(out);
     return rc;
@@ -698,11 +850,13 @@ int main(int argc, char **argv) {
     size_t sz = 0;
     dev_t in_dev = 0;
     ino_t in_ino = 0;
-    int rc = open_and_mmap_ro(argv[1], 64, &raw, &sz, &in_dev, &in_ino);
+    int rc = open_and_read_private(argv[1], 96, &raw, &sz, &in_dev, &in_ino);
     if (rc != 0) return rc;
 
     uint64_t hdr[8];
     memcpy(hdr, raw, 64);
+    uint8_t cat_group[32];
+    memcpy(cat_group, raw + 64, 32);
     uint64_t magic = hdr[0], N = hdr[1], P = hdr[2], H = hdr[3], G = hdr[4], B = hdr[5], seed = hdr[6], bin_mask = hdr[7];
 
     if (magic != MAGIC_IN) return 3;
@@ -710,8 +864,15 @@ int main(int argc, char **argv) {
     if (B == 1 || B > B_MAX) return 3;
     if ((bin_mask & 1ULL) != 0) return 3;
     if (P < 64 && (bin_mask >> P) != 0) return 3;
+    for (size_t k = 0; k < 32; k++) {
+        uint8_t g = cat_group[k];
+        if (g > 31) return 3;
+        if (g > 0) {
+            if (k >= P || ((bin_mask >> k) & 1ULL) == 0) return 3;
+        }
+    }
 
-    uint64_t meta_bytes = 64ULL + 8ULL * H + 8ULL * G;
+    uint64_t meta_bytes = 96ULL + 8ULL * H + 8ULL * G;
     uint64_t pad_bytes = (16ULL - (meta_bytes & 15ULL)) & 15ULL;
     uint64_t data_off = meta_bytes + pad_bytes;
     uint64_t f64_count = (P + 2ULL) * N;
@@ -719,7 +880,7 @@ int main(int argc, char **argv) {
     uint64_t expected_sz = data_off + f64_count * 8ULL;
     if (expected_sz < data_off || sz != (size_t)expected_sz) return 3;
 
-    const uint32_t *s_start = (const uint32_t *)(raw + 64);
+    const uint32_t *s_start = (const uint32_t *)(raw + 96);
     const uint32_t *s_count = s_start + H;
     const uint32_t *p_start = s_count + H;
     const uint32_t *p_count = p_start + G;
@@ -758,6 +919,18 @@ int main(int argc, char **argv) {
             if (is_bin && v != 0.0 && v != 1.0) return 7;
         }
     }
+    for (size_t i = 0; i < N; i++) {
+        uint64_t seen = 0;
+        for (size_t p = 1; p < P; p++) {
+            uint8_t g = cat_group[p];
+            if (g == 0) continue;
+            if (X_in[p * N + i] != 0.0) {
+                uint64_t bit = 1ULL << g;
+                if (seen & bit) return 7;
+                seen |= bit;
+            }
+        }
+    }
 
     size_t N_pad = (size_t)((N + 1ULL) & ~1ULL);
     double *y_work = (double *)calloc(N_pad, sizeof(double));
@@ -780,7 +953,7 @@ int main(int argc, char **argv) {
     double *X_act = (double *)calloc(P * N_pad, sizeof(double));
     double *link_X = (double *)calloc(3 * N_pad, sizeof(double));
     double *psu_mult = (double *)calloc(G, sizeof(double));
-    double *boot_store = B >= 2 ? (double *)calloc(3 * P * B, sizeof(double)) : NULL;
+    double *boot_store = B >= 2 ? (double *)calloc((3 * P + 2) * B, sizeof(double)) : NULL;
 
     if (!y_work || !w_norm || !w_pos || !d_ind || !ln_y || !eta1 || !eta2 || !mu2 || !v_buf ||
         !r_buf || !vx_tmp || !X_work || !y_act || !d_act || !lny_act || !w_act || !wpos_act ||
@@ -815,7 +988,6 @@ int main(int argc, char **argv) {
             w_pos[i] = 0.0;
         }
     }
-    /* Compute ln_y[i] = y>0 ? ln(y) : 0 via NEON ln_2d (using safe y_safe = max(y, 1.0)) */
     {
         const float64x2_t zero = vdupq_n_f64(0.0);
         const float64x2_t one = vdupq_n_f64(1.0);
@@ -843,14 +1015,14 @@ int main(int argc, char **argv) {
     /* Part 2: Gamma-Log IRLS */
     double beta2[P_MAX];
     memset(beta2, 0, sizeof(beta2));
-    beta2[0] = log(obs_pos_mean_y);
+    beta2[0] = vgetq_lane_f64(neon_ln_2d(vdupq_n_f64(obs_pos_mean_y)), 0);
     double dev2 = 0.0;
     uint64_t it2 = 0;
     if (!fit_gamma_log_irls_neon(X_work, y_work, ln_y, w_pos, N_pad, N_pad, P, beta2, eta2, r_buf, vx_tmp, NULL, &dev2, &it2)) {
         return 8;
     }
 
-    /* Compute mu2 = exp(eta2) and Pearson dispersion phi_hat */
+    /* Compute mu2 = exp(eta2) and Pearson dispersion phi_hat with positive guard */
     float64x2_t chi2_v = vdupq_n_f64(0.0);
     for (size_t i = 0; i < N_pad; i += 2) {
         float64x2_t mu = neon_exp_2d(vld1q_f64(eta2 + i));
@@ -859,46 +1031,16 @@ int main(int argc, char **argv) {
         float64x2_t r = vdivq_f64(vsubq_f64(vld1q_f64(y_work + i), mu), mu);
         chi2_v = vfmaq_f64(chi2_v, wp, vmulq_f64(r, r));
     }
-    double phi_hat = vaddvq_f64(chi2_v) / (w_pos_tot - (double)P);
+    double phi_den = w_pos_tot - (double)P;
+    if (!(phi_den > 0.0)) return 8;
+    double phi_hat = vaddvq_f64(chi2_v) / phi_den;
+    if (!(phi_hat > 0.0) || !is_finite_f64(phi_hat)) return 8;
 
-    /* Modified Park Test */
-    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    size_t n_ok_park = 0;
-    for (size_t i = 0; i < N; i++) {
-        if (w_pos[i] > 0.0) {
-            double diff = y_work[i] - mu2[i];
-            double r2 = diff * diff;
-            if (r2 > 0.0) {
-                double zx = eta2[i];
-                double zy = log(r2);
-                double zw = w_pos[i];
-                sw += zw;
-                sx += zw * zx;
-                sy += zw * zy;
-                sxx += zw * zx * zx;
-                sxy += zw * zx * zy;
-                n_ok_park++;
-            }
-        }
+    /* Vectorized NEON Modified Park Test */
+    double park_alpha = 0.0, park_lambda = 0.0, park_se = 0.0;
+    if (!compute_park_neon(w_pos, y_work, mu2, eta2, v_buf, N_pad, 1, &park_alpha, &park_lambda, &park_se)) {
+        return 8;
     }
-    double xbar = sx / sw;
-    double ybar = sy / sw;
-    double sxx_c = sxx - sw * xbar * xbar;
-    double sxy_c = sxy - sw * xbar * ybar;
-    double park_lambda = sxy_c / sxx_c;
-    double park_alpha = ybar - park_lambda * xbar;
-    double park_rss = 0.0;
-    for (size_t i = 0; i < N; i++) {
-        if (w_pos[i] > 0.0) {
-            double diff = y_work[i] - mu2[i];
-            double r2 = diff * diff;
-            if (r2 > 0.0) {
-                double e = log(r2) - (park_alpha + park_lambda * eta2[i]);
-                park_rss += w_pos[i] * e * e;
-            }
-        }
-    }
-    double park_se = sqrt((park_rss / ((double)n_ok_park - 2.0)) / sxx_c);
 
     /* Pregibon Link Test */
     for (size_t i = 0; i < N_pad; i += 2) {
@@ -912,7 +1054,7 @@ int main(int argc, char **argv) {
     double link_dev = 0.0;
     uint64_t link_iters = 0;
     if (!fit_gamma_log_irls_neon(link_X, y_work, ln_y, w_pos, N_pad, N_pad, 3, link_beta, v_buf,
-                                 w_act, vx_tmp, link_L, &link_dev, &link_iters)) {
+                                 r_buf, vx_tmp, link_L, &link_dev, &link_iters)) {
         return 8;
     }
     float64x2_t lchi2_v = vdupq_n_f64(0.0);
@@ -922,27 +1064,35 @@ int main(int argc, char **argv) {
         float64x2_t r = vdivq_f64(vsubq_f64(vld1q_f64(y_work + i), mu_l), mu_l);
         lchi2_v = vfmaq_f64(lchi2_v, wp, vmulq_f64(r, r));
     }
-    double link_phi = vaddvq_f64(lchi2_v) / (w_pos_tot - 3.0);
+    double link_phi_den = w_pos_tot - 3.0;
+    if (!(link_phi_den > 0.0)) return 8;
+    double link_phi = vaddvq_f64(lchi2_v) / link_phi_den;
+    if (!(link_phi > 0.0) || !is_finite_f64(link_phi)) return 8;
     double e2_rhs[3] = {0.0, 0.0, 1.0};
     double e2_sol[3];
     cholesky_solve(link_L, e2_rhs, e2_sol, 3);
-    double link_b2_se = sqrt(link_phi * e2_sol[2]);
+    double link_var2 = link_phi * e2_sol[2];
+    if (!(link_var2 > 0.0) || !is_finite_f64(link_var2)) return 8;
+    double link_b2_se = sqrt(link_var2);
     double link_b2_z = link_beta[2] / link_b2_se;
 
     /* Combined AMEs */
     compute_eta_neon(X_work, N_pad, N_pad, P, beta1, eta1);
     compute_eta_neon(X_work, N_pad, N_pad, P, beta2, eta2);
     double ame[P_MAX];
-    compute_ames_neon(X_work, w_norm, N_pad, N_pad, P, bin_mask, beta1, beta2, eta1, eta2, v_buf, mu2, r_buf, ame);
+    compute_ames_neon(X_work, w_norm, N_pad, N_pad, P, bin_mask, cat_group, beta1, beta2,
+                      eta1, eta2, v_buf, mu2, r_buf, link_X, ame);
     double pred_mean_y = ame[0];
 
-    /* Stratified-Cluster Rao-Wu PSU Resampling (B replicates) */
+    /* Stratified-Cluster Rao-Wu PSU Resampling (B replicates: beta1, beta2, AMEs, Park, Link) */
     double b1_se[P_MAX], b1_lo[P_MAX], b1_hi[P_MAX];
     double b2_se[P_MAX], b2_lo[P_MAX], b2_hi[P_MAX];
     double am_se[P_MAX], am_lo[P_MAX], am_hi[P_MAX];
     memset(b1_se, 0, sizeof(b1_se)); memset(b1_lo, 0, sizeof(b1_lo)); memset(b1_hi, 0, sizeof(b1_hi));
     memset(b2_se, 0, sizeof(b2_se)); memset(b2_lo, 0, sizeof(b2_lo)); memset(b2_hi, 0, sizeof(b2_hi));
     memset(am_se, 0, sizeof(am_se)); memset(am_lo, 0, sizeof(am_lo)); memset(am_hi, 0, sizeof(am_hi));
+    double park_boot_se = 0.0, park_ci_lo = 0.0, park_ci_hi = 0.0;
+    double link_boot_se = 0.0, link_ci_lo = 0.0, link_ci_hi = 0.0;
 
     if (B >= 2) {
         uint64_t rng_state = seed;
@@ -1000,13 +1150,37 @@ int main(int argc, char **argv) {
             if (!fit_gamma_log_irls_neon(X_act, y_act, lny_act, wpos_act, n_act_even, N_pad, P, rb2, eta2, r_buf, vx_tmp, NULL, &r_dev, &r_it2)) {
                 return 8;
             }
-            compute_ames_neon(X_act, w_act, n_act_even, N_pad, P, bin_mask, rb1, rb2, eta1, eta2, v_buf, mu2, r_buf, rame);
+            compute_ames_neon(X_act, w_act, n_act_even, N_pad, P, bin_mask, cat_group, rb1, rb2,
+                              eta1, eta2, v_buf, mu2, r_buf, link_X, rame);
+
+            /* Replicate Park slope (mu2 & eta2 are fresh from compute_ames_neon!) */
+            double r_pa = 0.0, r_plam = 0.0, r_pse = 0.0;
+            if (!compute_park_neon(wpos_act, y_act, mu2, eta2, v_buf, n_act_even, 0, &r_pa, &r_plam, &r_pse)) {
+                return 8;
+            }
+
+            /* Replicate Pregibon link_b2 (warm-started from full link_beta) */
+            for (size_t i = 0; i < n_act_even; i += 2) {
+                float64x2_t e2 = vld1q_f64(eta2 + i);
+                vst1q_f64(link_X + i, vdupq_n_f64(1.0));
+                vst1q_f64(link_X + N_pad + i, e2);
+                vst1q_f64(link_X + 2 * N_pad + i, vmulq_f64(e2, e2));
+            }
+            double rlink_b[3] = {link_beta[0], link_beta[1], link_beta[2]};
+            double rlink_dev = 0.0;
+            uint64_t rlink_it = 0;
+            if (!fit_gamma_log_irls_neon(link_X, y_act, lny_act, wpos_act, n_act_even, N_pad, 3,
+                                         rlink_b, v_buf, r_buf, vx_tmp, NULL, &rlink_dev, &rlink_it)) {
+                return 8;
+            }
 
             for (size_t p = 0; p < P; p++) {
                 boot_store[p * B + rep] = rb1[p];
                 boot_store[(P + p) * B + rep] = rb2[p];
                 boot_store[(2 * P + p) * B + rep] = rame[p];
             }
+            boot_store[(3 * P) * B + rep] = r_plam;
+            boot_store[(3 * P + 1) * B + rep] = rlink_b[2];
         }
 
         for (size_t p = 0; p < P; p++) {
@@ -1014,12 +1188,14 @@ int main(int argc, char **argv) {
             summarize_boot(boot_store + (P + p) * B, B, &b2_se[p], &b2_lo[p], &b2_hi[p]);
             summarize_boot(boot_store + (2 * P + p) * B, B, &am_se[p], &am_lo[p], &am_hi[p]);
         }
+        summarize_boot(boot_store + (3 * P) * B, B, &park_boot_se, &park_ci_lo, &park_ci_hi);
+        summarize_boot(boot_store + (3 * P + 1) * B, B, &link_boot_se, &link_ci_lo, &link_ci_hi);
     }
 
     uint64_t t1 = read_cntvct();
     uint64_t compute_ticks = t1 - t0;
 
-    size_t out_bytes = 64 + 128 + 12 * P * sizeof(double);
+    size_t out_bytes = 64 + 176 + 12 * P * sizeof(double);
     uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
     if (!out_buf) return 6;
     uint64_t ohdr[8] = {
@@ -1028,14 +1204,16 @@ int main(int argc, char **argv) {
         n_pos
     };
     memcpy(out_buf, ohdr, 64);
-    double scalars[16] = {
+    double scalars[22] = {
         ll1, dev2, phi_hat,
         park_alpha, park_lambda, park_se,
         link_beta[0], link_beta[1], link_beta[2], link_b2_se, link_b2_z,
-        obs_mean_y, pred_mean_y, obs_pos_rate, obs_pos_mean_y, w_mean
+        obs_mean_y, pred_mean_y, obs_pos_rate, obs_pos_mean_y, w_mean,
+        park_boot_se, park_ci_lo, park_ci_hi,
+        link_boot_se, link_ci_lo, link_ci_hi
     };
-    memcpy(out_buf + 64, scalars, 128);
-    double *dst = (double *)(out_buf + 192);
+    memcpy(out_buf + 64, scalars, 176);
+    double *dst = (double *)(out_buf + 240);
     memcpy(dst + 0 * P, beta1, P * sizeof(double));
     memcpy(dst + 1 * P, beta2, P * sizeof(double));
     memcpy(dst + 2 * P, ame, P * sizeof(double));
@@ -1048,6 +1226,16 @@ int main(int argc, char **argv) {
     memcpy(dst + 9 * P, am_se, P * sizeof(double));
     memcpy(dst + 10 * P, am_lo, P * sizeof(double));
     memcpy(dst + 11 * P, am_hi, P * sizeof(double));
+
+    /* Full post-compute IEEE-754 0x7FF finiteness guard before opening output */
+    const double *all_out = (const double *)(out_buf + 64);
+    size_t n_out_doubles = 22 + 12 * P;
+    for (size_t i = 0; i < n_out_doubles; i++) {
+        if (!is_finite_f64(all_out[i])) {
+            free(out_buf);
+            return 8;
+        }
+    }
 
     rc = write_file_no_alias(argv[2], out_buf, out_bytes, in_dev, in_ino);
     free(out_buf);

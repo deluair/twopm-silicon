@@ -9,9 +9,14 @@ from __future__ import annotations
 import struct
 from collections.abc import Callable
 
+
+class _SpReg(int):
+    """Distinct type for ARM64 stack pointer (register encoding 31, distinct from XZR)."""
+
+
 # Register constants
 XZR = 31
-SP = 31
+SP = _SpReg(31)
 FP = 29
 LR = 30
 
@@ -125,8 +130,10 @@ class Arm64Asm:
 
     def mov(self, rd: int, rm: int) -> None:
         """64-bit register move (ORR Xd, XZR, Xm; or ADD Xd, Xm, #0 if SP involved)."""
-        if rd == SP or rm == SP:
+        if isinstance(rd, _SpReg) or isinstance(rm, _SpReg):
             self.add_imm(rd, rm, 0)
+        elif rd == 31 or rm == 31:
+            raise ValueError("Do not pass XZR (31) to mov(); use movz(rd, 0) or explicit SP")
         else:
             self.emit(0xAA0003E0 | (_check_reg(rm) << 16) | _check_reg(rd))
 
@@ -265,6 +272,14 @@ class Arm64Asm:
         immr = (-shift) & 63
         imms = 63 - shift
         self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def lslv(self, rd: int, rn: int, rm: int) -> None:
+        """LSLV Xd, Xn, Xm (variable 64-bit logical shift left)."""
+        self.emit(0x9AC02000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def lsrv(self, rd: int, rn: int, rm: int) -> None:
+        """LSRV Xd, Xn, Xm (variable 64-bit logical shift right)."""
+        self.emit(0x9AC02400 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
     def lsr_imm(self, rd: int, rn: int, shift: int) -> None:
         # UBFM Xd, Xn, #shift, #63

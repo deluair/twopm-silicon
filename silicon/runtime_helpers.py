@@ -1,14 +1,21 @@
 """Reusable raw ARM64 machine-code runtime routines (zero libc, zero printf, zero libm).
 
 All OS interaction uses direct XNU kernel traps (`svc #0x80`):
-  - SYS_exit (1), SYS_write (4), SYS_open (5), SYS_close (6),
-    SYS_mmap (197), SYS_lseek (199), SYS_ftruncate (201), SYS_fstat64 (339).
+  - SYS_exit (1), SYS_read (3), SYS_write (4), SYS_open (5), SYS_close (6),
+    SYS_mmap (197), SYS_ftruncate (201), SYS_fstat64 (339).
 
-Zero-TOCTOU output aliasing guard:
+Private immutable input snapshot:
+  `emit_open_read_private_subroutine` opens the input file `O_RDONLY`, runs `fstat64(fd)`,
+  enforces `min_size <= st_size <= MAX_INPUT_BYTES` (256 MiB), allocates private anonymous RW
+  memory via `SYS_mmap(MAP_PRIVATE | MAP_ANON)`, and reads the entire file via a partial-read
+  loop before closing the descriptor — eliminating concurrent truncation `SIGBUS` and
+  post-validation TOCTOU mutation.
+
+Zero-TOCTOU output aliasing guard & checked close:
   `emit_write_file_no_alias_subroutine` opens the output file with `O_WRONLY | O_CREAT`
   (WITHOUT `O_TRUNC`), calls `fstat64(out_fd)` on the OPENED file descriptor, verifies
-  `(out_dev, out_ino) != (in_dev, in_ino)` BEFORE calling `ftruncate(out_fd, 0)`, and only
-  then truncates and writes.
+  `(out_dev, out_ino) != (in_dev, in_ino)` BEFORE calling `ftruncate(out_fd, 0)`, writes
+  all bytes with partial-write handling, and checks the `SYS_close(out_fd)` return status.
 """
 
 from __future__ import annotations
@@ -17,13 +24,16 @@ from silicon.arm64 import FP, LR, SP, Arm64Asm
 
 # macOS arm64 XNU BSD syscall numbers (passed in X16 before `svc #0x80`)
 SYS_EXIT = 1
+SYS_READ = 3
 SYS_WRITE = 4
 SYS_OPEN = 5
 SYS_CLOSE = 6
 SYS_MMAP = 197
-SYS_LSEEK = 199
 SYS_FTRUNCATE = 201
 SYS_FSTAT64 = 339
+
+# Maximum bounded private input snapshot size (256 MiB; max valid N=500k, P=32 input is ~136.5 MiB)
+MAX_INPUT_BYTES = 256 * 1024 * 1024
 
 # mmap & open flags on macOS arm64
 PROT_READ = 1
@@ -32,7 +42,6 @@ MAP_PRIVATE = 0x0002
 MAP_ANON = 0x1000
 O_WRONLY_CREAT = 0x0201  # O_WRONLY (0x1) | O_CREAT (0x200), NO O_TRUNC!
 FILE_MODE_644 = 0o644
-SEEK_END = 2
 
 
 def emit_exit(asm: Arm64Asm, code: int = 0) -> None:
@@ -100,16 +109,21 @@ def emit_streq_subroutine(asm: Arm64Asm, fn_label: str = "_streq") -> None:
     asm.ret()
 
 
-def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mmap_ro") -> None:
-    """Open file O_RDONLY, fstat64 for (st_dev, st_ino), measure size via lseek, and mmap RO.
+def emit_open_read_private_subroutine(asm: Arm64Asm, fn_label: str = "_open_read_private") -> None:
+    """Open file O_RDONLY, fstat64 for (st_dev, st_ino, st_size), and read into private MAP_ANON RAM.
 
     Input:  x0 = path_ptr, x1 = min_size
-    Output: x0 = mmap_ptr, x1 = file_size, x2 = st_dev (u32 zero-ext), x3 = st_ino (u64)
-    Preserves x19-x28, FP, LR. Exits with code 2 on open/fstat/lseek/size/mmap failure.
+    Output: x0 = buf_ptr (private anonymous RAM), x1 = file_size, x2 = st_dev (u32), x3 = st_ino (u64)
+    Preserves x19-x28, FP, LR.
+    Exit codes:
+      2 = open / fstat64 / short-file (< min_size) / read error / unexpected EOF
+      6 = file_size > MAX_INPUT_BYTES (256 MiB) or anonymous mmap allocation failure
     """
+    # macOS arm64 struct stat64 offsets: st_dev=0 (4B), st_ino=8 (8B), st_size=96 (8B)
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
-    asm.sub_imm(SP, SP, 160)
+    asm.sub_imm(SP, SP, 192)
+    # Stack frame: [SP+0]=st_dev, [SP+8]=st_ino, [SP+16]=file_size, [SP+24]=buf_ptr, [SP+32..175]=stat64
     asm.mov(9, 1)  # min_size
 
     asm.movz(1, 0)  # O_RDONLY
@@ -120,10 +134,10 @@ def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mma
     asm.b_cond("cc", ok_open)
     emit_exit(asm, 2)
     asm.label(ok_open)
-    asm.mov(10, 0)  # fd
+    asm.mov(10, 0)  # x10 = fd
 
     asm.mov(0, 10)
-    asm.add_imm(1, SP, 16)
+    asm.add_imm(1, SP, 32)
     asm.movz(16, SYS_FSTAT64)
     asm.svc(0x80)
     ok_fstat = f"{fn_label}_fstat_ok"
@@ -133,39 +147,44 @@ def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mma
     asm.svc(0x80)
     emit_exit(asm, 2)
     asm.label(ok_fstat)
-    asm.ldr_w(13, SP, 16)  # st_dev (offset 0, 4 B)
-    asm.ldr(14, SP, 24)  # st_ino (offset 8, 8 B)
+
+    asm.ldr_w(13, SP, 32)  # st_dev (offset 0)
+    asm.ldr(14, SP, 40)  # st_ino (offset 8)
+    asm.ldr(11, SP, 128)  # st_size (offset 96 -> 32 + 96 = 128)
     asm.str(13, SP, 0)
     asm.str(14, SP, 8)
+    asm.str(11, SP, 16)
 
-    asm.mov(0, 10)
-    asm.movz(1, 0)
-    asm.movz(2, SEEK_END)
-    asm.movz(16, SYS_LSEEK)
-    asm.svc(0x80)
-    ok_lseek = f"{fn_label}_lseek_ok"
-    asm.b_cond("cc", ok_lseek)
-    asm.mov(0, 10)
-    asm.movz(16, SYS_CLOSE)
-    asm.svc(0x80)
-    emit_exit(asm, 2)
-    asm.label(ok_lseek)
-    asm.mov(11, 0)  # file_size
-
-    ok_size = f"{fn_label}_size_ok"
+    # Check st_size >= min_size (signed/unsigned: reject negative st_size too via cmp_imm 0 / hs)
+    ok_min = f"{fn_label}_min_ok"
     asm.cmp(11, 9)
-    asm.b_cond("hs", ok_size)
+    asm.b_cond("ge", ok_min)
     asm.mov(0, 10)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
     emit_exit(asm, 2)
-    asm.label(ok_size)
+    asm.label(ok_min)
 
+    # Check bounded private copy: st_size <= MAX_INPUT_BYTES (256 MiB), else exit 6
+    ok_max = f"{fn_label}_max_ok"
+    asm.mov_imm64(13, MAX_INPUT_BYTES)
+    asm.cmp(11, 13)
+    asm.b_cond("ls", ok_max)
+    asm.mov(0, 10)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 6)
+    asm.label(ok_max)
+
+    # Allocate private anonymous RW buffer rounded up to 16 KiB page (exit 6 on failure)
+    asm.mov_imm64(13, 16383)
+    asm.add(1, 11, 13)
+    asm.movn(13, 16383)
+    asm.and_reg(1, 1, 13)
     asm.movz(0, 0)
-    asm.mov(1, 11)
-    asm.movz(2, PROT_READ)
-    asm.movz(3, MAP_PRIVATE)
-    asm.mov(4, 10)
+    asm.movz(2, PROT_READ | PROT_WRITE)
+    asm.movz(3, MAP_PRIVATE | MAP_ANON)
+    asm.movn(4, 0)
     asm.movz(5, 0)
     asm.movz(16, SYS_MMAP)
     asm.svc(0x80)
@@ -174,19 +193,50 @@ def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mma
     asm.mov(0, 10)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
-    emit_exit(asm, 2)
+    emit_exit(asm, 6)
     asm.label(ok_mmap)
-    asm.mov(12, 0)  # mmap_ptr
+    asm.str(0, SP, 24)  # buf_ptr
 
+    # Partial-read-safe loop: read exact file_size bytes into private anonymous memory
+    asm.mov(12, 0)  # cur_ptr
+    asm.ldr(13, SP, 16)  # rem = file_size
+    r_loop = f"{fn_label}_rloop"
+    r_done = f"{fn_label}_rdone"
+    asm.label(r_loop)
+    asm.cbz(13, r_done)
+    asm.mov(0, 10)
+    asm.mov(1, 12)
+    asm.mov(2, 13)
+    asm.movz(16, SYS_READ)
+    asm.svc(0x80)
+    ok_r = f"{fn_label}_r_ok"
+    asm.b_cond("cc", ok_r)
+    asm.mov(0, 10)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 2)
+    asm.label(ok_r)
+    asm.cbnz(0, f"{fn_label}_r_nz")
+    # Unexpected EOF (concurrent truncation!)
+    asm.mov(0, 10)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 2)
+    asm.label(f"{fn_label}_r_nz")
+    asm.add(12, 12, 0)
+    asm.sub(13, 13, 0)
+    asm.b(r_loop)
+
+    asm.label(r_done)
     asm.mov(0, 10)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
 
-    asm.mov(0, 12)
-    asm.mov(1, 11)
-    asm.ldr(2, SP, 0)
-    asm.ldr(3, SP, 8)
-    asm.add_imm(SP, SP, 160)
+    asm.ldr(0, SP, 24)  # buf_ptr
+    asm.ldr(1, SP, 16)  # file_size
+    asm.ldr(2, SP, 0)  # st_dev
+    asm.ldr(3, SP, 8)  # st_ino
+    asm.add_imm(SP, SP, 192)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
@@ -304,6 +354,10 @@ def emit_write_file_no_alias_subroutine(
     asm.mov(0, 11)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
+    ok_close = f"{fn_label}_close_ok"
+    asm.b_cond("cc", ok_close)
+    emit_exit(asm, 5)
+    asm.label(ok_close)
     asm.add_imm(SP, SP, 192)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()

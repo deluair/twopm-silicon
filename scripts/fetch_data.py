@@ -38,6 +38,12 @@ EXPECTED_FILES = frozenset(
         "data/meps_2024_twopm.csv",
     }
 )
+ALLOWED_NON_MANIFEST_DATA_FILES = frozenset(
+    {
+        "data/manifest.json",
+        "data/benchmark_results.json",
+    }
+)
 TEXT_FILES = frozenset({"data/meps_2024_twopm.csv"})
 
 COVARIATE_NAMES = [
@@ -114,17 +120,44 @@ def verify_manifest() -> int:
             return 1
         print(f"  OK {rel}: {got_sz:,} B sha256={got_sha[:16]}...")
 
+    # Exact-set filesystem check: reject ANY unexpected extra files inside data/
+    allowed_all = EXPECTED_FILES | ALLOWED_NON_MANIFEST_DATA_FILES
+    actual_data_files = {
+        p.relative_to(ROOT).as_posix()
+        for p in DATA_DIR.rglob("*")
+        if p.is_file()
+    }
+    extra_files = sorted(actual_data_files - allowed_all)
+    if extra_files:
+        print(f"FAIL: unexpected unpinned file(s) in data/: {extra_files}", file=sys.stderr)
+        return 1
+
     print(f"PASS: verified exact set of {len(EXPECTED_FILES)} pinned primary-source & derived files.")
     return 0
 
 
 def refresh_data(force_download: bool = False) -> int:
+    prev_files: dict[str, dict] = {}
+    if MANIFEST_PATH.is_file():
+        try:
+            prev_files = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("files", {})
+        except Exception:
+            prev_files = {}
+
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     meps_zip = RAW_DIR / "h256dta.zip"
 
     if force_download or not meps_zip.is_file():
         print(f"Downloading AHRQ MEPS HC-256 (2024) from {MEPS_URL} ...")
         _download(MEPS_URL, meps_zip)
+        if "data/raw/h256dta.zip" in prev_files:
+            old_sha = prev_files["data/raw/h256dta.zip"].get("sha256")
+            new_sha, _ = sha256_file(meps_zip)
+            if old_sha and new_sha != old_sha:
+                print(
+                    f"NOTICE: upstream h256dta.zip SHA-256 changed: {old_sha[:16]}... -> {new_sha[:16]}...",
+                    file=sys.stderr,
+                )
 
     with zipfile.ZipFile(meps_zip) as zf:
         dta_name = [n for n in zf.namelist() if n.lower().endswith(".dta")][0]
@@ -219,6 +252,13 @@ def refresh_data(force_download: bool = False) -> int:
     for rel in sorted(EXPECTED_FILES):
         h, sz = sha256_file(ROOT / rel)
         files_meta[rel] = {"bytes": sz, "sha256": h}
+        old_meta = prev_files.get(rel)
+        if isinstance(old_meta, dict) and old_meta.get("sha256") and old_meta["sha256"] != h:
+            print(
+                f"NOTICE: {rel} SHA-256 changed on refresh: "
+                f"{old_meta['sha256'][:16]}... -> {h[:16]}...",
+                file=sys.stderr,
+            )
 
     w = out["PERWT24F"].to_numpy(dtype=np.float64)
     y = out["TOTEXP24"].to_numpy(dtype=np.float64)

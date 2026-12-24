@@ -23,6 +23,7 @@ from silicon.kernels_neon import (  # noqa: E402
     emit_compute_ames,
     emit_compute_eta,
     emit_compute_grad,
+    emit_compute_park,
     emit_eval_gamma_dev_and_r,
     emit_eval_logit_ll_and_p,
     emit_fit_gamma_log_irls,
@@ -40,7 +41,7 @@ from silicon.math_neon import (  # noqa: E402
 from silicon.runtime_helpers import (  # noqa: E402
     emit_exit,
     emit_mmap_anon,
-    emit_open_lseek_mmap_ro_subroutine,
+    emit_open_read_private_subroutine,
     emit_print_f64_subroutine,
     emit_print_u64_subroutine,
     emit_streq_subroutine,
@@ -49,8 +50,8 @@ from silicon.runtime_helpers import (  # noqa: E402
 )
 
 # Magic constants
-MAGIC_IN = 0x31304E494D505754  # "TWPMIN01"
-MAGIC_OUT = 0x3130544F4D505754  # "TWPMOT01"
+MAGIC_IN = 0x32304E494D505754  # "TWPMIN02"
+MAGIC_OUT = 0x3230544F4D505754  # "TWPMOT02"
 MAGIC_MATH_IN = 0x3148544D4D505754  # "TWPMMTH1"
 MAGIC_MATH_OT = 0x314F544D4D505754  # "TWPMMTO1"
 
@@ -103,10 +104,11 @@ WS_CNTFRQ = 0x160
 WS_T0 = 0x168
 WS_TICKS = 0x170
 WS_ITERS = 0x178
-# 16 scalar diagnostics (f64) at 0x180..0x1F8
+# 22 scalar diagnostics (f64) at 0x180..0x228
 WS_SCALARS = 0x180
-WS_W_TOT = 0x200
-WS_W_POS_TOT = 0x208
+WS_W_TOT = 0x230
+WS_W_POS_TOT = 0x238
+WS_CAT_GROUP = 0x240  # 32 bytes (0x240..0x25F)
 WS_HDR_BYTES = 0x280
 
 # Scratch sub-offsets (relative to WS_SCRATCH)
@@ -120,6 +122,7 @@ SC_LINK_BETA = 18688
 SC_LINK_L = 18720
 SC_E2_RHS = 18800
 SC_E2_SOL = 18832
+SC_RLINK_BETA = 18864
 SC_ARGS = 18944
 SC_TOTAL = 20480
 
@@ -149,7 +152,6 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
 
     c_zero = asm.add_f64_const("_m_zero", 0.0)
     c_one = asm.add_f64_const("_m_one", 1.0)
-    c_two = asm.add_f64_const("_m_two", 2.0)
     c_three = asm.add_f64_const("_m_three", 3.0)
     c_zero2 = asm.add_f64x2_const("_m_zero2", 0.0)
     c_one2 = asm.add_f64x2_const("_m_one2", 1.0)
@@ -183,7 +185,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.label("_mode_test_math")
     asm.ldr(0, 27, 16)  # argv[2] = in_path
     asm.movz(1, 16)  # min_size = 16
-    asm.bl("_open_mmap_ro")
+    asm.bl("_open_read_private")
     asm.mov(19, 0)  # in_ptr
     asm.mov(20, 1)  # in_size
     asm.mov(21, 2)  # in_dev
@@ -258,6 +260,17 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.subs_imm(13, 13, 1)
     asm.b_cond("ne", tm_run)
 
+    # Post-compute finiteness check on all 2*M math outputs (exit 8 on any NaN/Inf)
+    asm.mov_imm64(15, 0x7FF0000000000000)
+    asm.add_imm(9, 25, 16)
+    asm.lsl_imm(10, 23, 1)  # 2 * M
+    tm_chk = "_tm_chk"
+    asm.label(tm_chk)
+    asm.ldr_post(12, 9, 8)
+    _emit_check_f64_finite_reg(asm, 12, "_err8", 15)
+    asm.subs_imm(10, 10, 1)
+    asm.b_cond("ne", tm_chk)
+
     # Write output via TOCTOU-free _write_file_no_alias
     asm.ldr(0, 27, 24)  # argv[3] = out_path
     asm.mov(1, 25)
@@ -272,8 +285,8 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     # =========================================================================
     asm.label("_mode_twopm")
     asm.ldr(0, 27, 8)  # argv[1] = in_path
-    asm.movz(1, 64)
-    asm.bl("_open_mmap_ro")
+    asm.movz(1, 96)  # TWPMIN02 header is 96 bytes
+    asm.bl("_open_read_private")
     # Save temporarily in x20..x23 until workspace is allocated
     asm.mov(20, 0)  # in_ptr
     asm.mov(21, 1)  # in_size
@@ -324,25 +337,42 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     # bin_mask: bit 0 must be 0, bits >= P must be 0
     asm.ldr(9, 20, 56)  # bin_mask
     asm.tbnz(9, 0, "_err3")
-    # Build valid_mask = (1 << P) - 1 via loop or shift? Shift variable not in Arm64Asm -> check bit by bit?
-    # Simpler: for P <= 32, check (bin_mask >> P) == 0 by computing 1 << P in a loop!
     asm.movz(10, 1)
-    asm.mov(11, 25)
-    bm_sh = "_bm_sh"
-    asm.label(bm_sh)
-    asm.lsl_imm(10, 10, 1)
-    asm.subs_imm(11, 11, 1)
-    asm.b_cond("ne", bm_sh)
+    asm.lslv(10, 10, 25)
     asm.sub_imm(10, 10, 1)  # (1 << P) - 1
     asm.and_reg(11, 9, 10)
     asm.cmp(11, 9)
     asm.b_cond("ne", "_err3")
 
+    # Validate cat_group[0..31] at header offset 64..95 (exit 3)
+    #   - k >= P => cat_group[k] == 0
+    #   - cat_group[k] <= 31
+    #   - cat_group[k] > 0 => ((bin_mask >> k) & 1) == 1
+    asm.add_imm(10, 20, 64)  # cat_group base
+    asm.movz(11, 0)  # k = 0..31
+    v_cg = "_v_cg"
+    v_cg_next = "_v_cg_next"
+    asm.label(v_cg)
+    asm.cmp_imm(11, 32)
+    asm.b_cond("hs", "_v_cg_done")
+    asm.ldrb_reg(12, 10, 11)  # g = cat_group[k]
+    asm.cmp_imm(12, 31)
+    asm.b_cond("hi", "_err3")
+    asm.cbz(12, v_cg_next)
+    asm.cmp(11, 25)
+    asm.b_cond("hs", "_err3")
+    asm.lsrv(13, 9, 11)
+    asm.tbz(13, 0, "_err3")
+    asm.label(v_cg_next)
+    asm.add_imm(11, 11, 1)
+    asm.b(v_cg)
+    asm.label("_v_cg_done")
+
     # Overflow-safe expected input size check
-    # meta_bytes = 64 + 8*H + 8*G; data_off = (meta_bytes + 15) & ~15
+    # meta_bytes = 96 + 8*H + 8*G; data_off = (meta_bytes + 15) & ~15
     asm.add(9, 26, 28)
     asm.lsl_imm(9, 9, 3)
-    asm.add_imm(9, 9, 64)
+    asm.add_imm(9, 9, 96)
     asm.add_imm(9, 9, 15)
     asm.movn(10, 15)
     asm.and_reg(11, 9, 10)  # x11 = data_off
@@ -362,7 +392,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b_cond("ne", "_err3")
 
     # Validate strata partition [0, G) with s_count[h] >= 2
-    asm.add_imm(9, 20, 64)  # s_start
+    asm.add_imm(9, 20, 96)  # s_start (after 96-byte header)
     asm.lsl_imm(10, 26, 2)
     asm.add(10, 9, 10)  # s_count
     asm.movz(12, 0)  # g_cursor
@@ -472,6 +502,45 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b(v_xp)
     asm.label("_v_xdone")
 
+    # Validate mutual exclusivity of categorical dummy groups (exit 7 if sum > 1 in any row!)
+    # For each row i in 0..N-1: maintain a 32-bit mask of groups already active (== 1.0) in row i
+    asm.add(9, 20, 11)
+    asm.lsl_imm(10, 24, 4)  # 2 * N * 8
+    asm.add(9, 9, 10)  # x9 = X_in base
+    asm.lsl_imm(10, 24, 3)  # x10 = col_bytes_in = N * 8
+    asm.add_imm(14, 20, 64)  # x14 = cat_group[32]
+    asm.movz(12, 0)  # i = 0
+    v_mx_i = "_v_mx_i"
+    v_mx_p = "_v_mx_p"
+    v_mx_pnext = "_v_mx_pnext"
+    asm.label(v_mx_i)
+    asm.cmp(12, 24)
+    asm.b_cond("hs", "_v_mx_done")
+    asm.movz(15, 0)  # seen_groups_mask = 0
+    asm.movz(13, 1)  # p = 1..P-1
+    asm.label(v_mx_p)
+    asm.cmp(13, 25)
+    asm.b_cond("hs", "_v_mx_inext")
+    asm.ldrb_reg(6, 14, 13)  # g = cat_group[p]
+    asm.cbz(6, v_mx_pnext)
+    asm.mul(7, 13, 10)
+    asm.add(7, 9, 7)
+    asm.ldr_d_reg_lsl3(0, 7, 12)  # X_in[p][i]
+    asm.fcmp_d(0, 1)  # == 0.0? (d1 still holds 0.0)
+    asm.b_cond("eq", v_mx_pnext)
+    asm.movz(7, 1)
+    asm.lslv(7, 7, 6)  # 1 << g
+    asm.and_reg(8, 15, 7)
+    asm.cbnz(8, "_err7")  # two mutually exclusive dummies == 1.0 in same row!
+    asm.orr_reg(15, 15, 7)
+    asm.label(v_mx_pnext)
+    asm.add_imm(13, 13, 1)
+    asm.b(v_mx_p)
+    asm.label("_v_mx_inext")
+    asm.add_imm(12, 12, 1)
+    asm.b(v_mx_i)
+    asm.label("_v_mx_done")
+
     # --- Allocate Single Contiguous Anonymous Workspace via SYS_mmap (outside timer) ---
     # N_pad = (N + 1) & ~1
     asm.add_imm(9, 24, 1)
@@ -479,7 +548,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.and_reg(12, 9, 10)  # x12 = N_pad
 
     # Total workspace bytes:
-    #   WS_HDR_BYTES + (19 + 2*P)*N_pad*8 + G*8 + 3*P*B*8 + (192 + 12*P*8) + SC_TOTAL + 4096 padding
+    #   WS_HDR_BYTES + (19 + 2*P)*N_pad*8 + G*8 + (3*P + 2)*B*8 + (240 + 12*P*8) + SC_TOTAL + 65536
     asm.lsl_imm(9, 25, 1)
     asm.add_imm(9, 9, 19)  # 19 + 2*P
     asm.mul(9, 9, 12)
@@ -487,9 +556,11 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.lsl_imm(10, 28, 3)  # G * 8
     asm.add(9, 9, 10)
     asm.ldr(10, 20, 40)  # B
-    asm.mul(10, 10, 25)  # P * B
-    asm.movz(13, 24)
-    asm.mul(10, 10, 13)  # 3 * P * B * 8
+    asm.add(13, 25, 25)
+    asm.add(13, 13, 25)
+    asm.add_imm(13, 13, 2)  # 3*P + 2
+    asm.mul(10, 10, 13)
+    asm.lsl_imm(10, 10, 3)  # (3*P + 2) * B * 8
     asm.add(9, 9, 10)
     asm.mov_imm64(10, WS_HDR_BYTES + SC_TOTAL + 65536)
     asm.add(9, 9, 10)
@@ -525,8 +596,13 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(12, 19, WS_N_PAD)
     asm.str(17, 19, WS_N_POS)
 
-    # Input sub-pointers
-    asm.add_imm(9, 20, 64)
+    # Copy 32-byte cat_group[0..31] into WS_CAT_GROUP
+    for q_off in (0, 8, 16, 24):
+        asm.ldr(9, 20, 64 + q_off)
+        asm.str(9, 19, WS_CAT_GROUP + q_off)
+
+    # Input sub-pointers (after 96-byte header)
+    asm.add_imm(9, 20, 96)
     asm.str(9, 19, WS_S_START)
     asm.lsl_imm(10, 26, 2)
     asm.add(9, 9, 10)
@@ -580,14 +656,16 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     _emit_alloc_ws_slice(asm, WS_PSU_MULT, 22)
 
     asm.ldr(22, 19, WS_B)
-    asm.mul(22, 22, 25)
-    asm.movz(9, 24)
-    asm.mul(22, 22, 9)  # 3 * P * B * 8
+    asm.add(9, 25, 25)
+    asm.add(9, 9, 25)
+    asm.add_imm(9, 9, 2)  # 3*P + 2
+    asm.mul(22, 22, 9)
+    asm.lsl_imm(22, 22, 3)  # (3*P + 2) * B * 8
     _emit_alloc_ws_slice(asm, WS_BOOT_STORE, 22)
 
     asm.movz(9, 96)
     asm.mul(22, 25, 9)
-    asm.add_imm(22, 22, 192)  # 64 + 128 + 12*P*8
+    asm.add_imm(22, 22, 240)  # 64 + 176 + 12*P*8
     _emit_alloc_ws_slice(asm, WS_OUT_BUF, 22)
 
     asm.mov_imm64(22, SC_TOTAL)
@@ -839,111 +917,32 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d(1, 19, WS_W_POS_TOT)
     asm.ldr(9, 19, WS_P)
     asm.ucvtf_d_x(2, 9)
-    asm.fsub_d(1, 1, 2)
+    asm.fsub_d(1, 1, 2)  # d1 = w_pos_tot - P
+    asm.ldr_d_lit(3, c_zero)
+    asm.fcmp_d(1, 3)
+    asm.b_cond("gt", "_phi_den_ok")
+    asm.b("_err8")
+    asm.label("_phi_den_ok")
     asm.fdiv_d(0, 0, 1)
+    asm.fcmp_d(0, 3)
+    asm.b_cond("gt", "_phi_val_ok")
+    asm.b("_err8")
+    asm.label("_phi_val_ok")
     asm.str_d(0, 19, WS_SCALARS + 2 * 8)  # phi_hat
 
-    # --- Stage 4: Manning-Mullahy (2001) Modified Park Test (using _ln_2d!) ---
-    # Store zy = ln((y - mu2)^2) into v_buf[i] for valid rows, accumulate sw, sx, sy, sxx, sxy
-    asm.ldr(9, 19, WS_W_POS)
-    asm.ldr(10, 19, WS_Y_WORK)
-    asm.ldr(11, 19, WS_MU2)
-    asm.ldr(12, 19, WS_ETA2)
-    asm.ldr(13, 19, WS_V_BUF)  # store zy = ln(r2) here for RSS pass!
-    asm.ldr(14, 19, WS_N)
-    asm.movz(15, 0)  # n_ok_park
-    asm.ldr_d_lit(16, c_zero)  # sw
-    asm.ldr_d_lit(17, c_zero)  # sx
-    asm.ldr_d_lit(18, c_zero)  # sy
-    asm.ldr_d_lit(19, c_zero)  # sxx
-    asm.ldr_d_lit(20, c_zero)  # sxy
-    asm.ldr_d_lit(21, c_zero)  # 0.0
-    pk_loop = "_pk_loop"
-    pk_skip = "_pk_skip"
-    asm.label(pk_loop)
-    asm.ldr_d_post(7, 9, 8)  # w_pos
-    asm.ldr_d_post(8, 10, 8)  # y
-    asm.ldr_d_post(9, 11, 8)  # mu2
-    asm.ldr_d_post(10, 12, 8)  # eta2 (zx)
-    asm.fcmp_d(7, 21)
-    asm.b_cond("gt", "_pk_wpos")
-    asm.str_d_post(21, 13, 8)
-    asm.b(pk_skip)
-    asm.label("_pk_wpos")
-    asm.fsub_d(0, 8, 9)
-    asm.fmul_d(0, 0, 0)  # r2 = (y - mu2)^2
-    asm.fcmp_d(0, 21)
-    asm.b_cond("gt", "_pk_rpos")
-    asm.str_d_post(21, 13, 8)
-    asm.b(pk_skip)
-    asm.label("_pk_rpos")
-    asm.dup_2d_elem0(0, 0)
-    asm.bl("_ln_2d")  # d0 = zy = ln(r2) (preserves v7..v31 and GP!)
-    asm.str_d_post(0, 13, 8)
-    asm.fadd_d(16, 16, 7)  # sw
-    asm.fmadd_d(17, 7, 10, 17)  # sx += zw * zx
-    asm.fmadd_d(18, 7, 0, 18)  # sy += zw * zy
-    asm.fmul_d(1, 7, 10)  # zw * zx
-    asm.fmadd_d(19, 1, 10, 19)  # sxx += zw * zx^2
-    asm.fmadd_d(20, 1, 0, 20)  # sxy += zw * zx * zy
-    asm.add_imm(15, 15, 1)
-    asm.label(pk_skip)
-    asm.subs_imm(14, 14, 1)
-    asm.b_cond("ne", pk_loop)
-
-    # xbar = sx/sw, ybar = sy/sw, sxx_c = sxx - sw*xbar^2, sxy_c = sxy - sw*xbar*ybar
-    asm.fdiv_d(1, 17, 16)  # xbar
-    asm.fdiv_d(2, 18, 16)  # ybar
-    asm.fmul_d(3, 16, 1)  # sw * xbar
-    asm.fmsub_d(4, 3, 1, 19)  # sxx_c
-    asm.fmsub_d(5, 3, 2, 20)  # sxy_c
-    asm.fdiv_d(22, 5, 4)  # park_lambda
-    asm.fmsub_d(23, 22, 1, 2)  # park_alpha = ybar - lambda * xbar
-    asm.str_d(23, 19, WS_SCALARS + 3 * 8)
-    asm.str_d(22, 19, WS_SCALARS + 4 * 8)
-
-    # Park RSS pass (reusing zy saved in v_buf!)
-    asm.ldr(9, 19, WS_W_POS)
-    asm.ldr(10, 19, WS_Y_WORK)
-    asm.ldr(11, 19, WS_MU2)
-    asm.ldr(12, 19, WS_ETA2)
-    asm.ldr(13, 19, WS_V_BUF)
-    asm.ldr(14, 19, WS_N)
-    asm.ldr_d_lit(24, c_zero)  # park_rss
-    pk_rss = "_pk_rss"
-    pk_rskip = "_pk_rskip"
-    asm.label(pk_rss)
-    asm.ldr_d_post(7, 9, 8)
-    asm.ldr_d_post(8, 10, 8)
-    asm.ldr_d_post(9, 11, 8)
-    asm.ldr_d_post(10, 12, 8)
-    asm.ldr_d_post(11, 13, 8)  # zy
-    asm.fcmp_d(7, 21)
-    asm.b_cond("gt", "_pk_rwpos")
-    asm.b(pk_rskip)
-    asm.label("_pk_rwpos")
-    asm.fsub_d(0, 8, 9)
-    asm.fmul_d(0, 0, 0)
-    asm.fcmp_d(0, 21)
-    asm.b_cond("gt", "_pk_rrpos")
-    asm.b(pk_rskip)
-    asm.label("_pk_rrpos")
-    asm.fmadd_d(0, 22, 10, 23)  # alpha + lambda * zx
-    asm.fsub_d(0, 11, 0)  # e
-    asm.fmul_d(0, 0, 0)
-    asm.fmadd_d(24, 7, 0, 24)
-    asm.label(pk_rskip)
-    asm.subs_imm(14, 14, 1)
-    asm.b_cond("ne", pk_rss)
-
-    # park_se = sqrt((park_rss / (n_ok_park - 2)) / sxx_c)
-    asm.ucvtf_d_x(0, 15)
-    asm.ldr_d_lit(1, c_two)
-    asm.fsub_d(0, 0, 1)
-    asm.fdiv_d(0, 24, 0)
-    asm.fdiv_d(0, 0, 4)  # d4 still holds sxx_c!
-    asm.fsqrt_d(0, 0)
-    asm.str_d(0, 19, WS_SCALARS + 5 * 8)
+    # --- Stage 4: Vectorized NEON Manning-Mullahy (2001) Modified Park Test ---
+    asm.ldr(0, 19, WS_W_POS)
+    asm.ldr(1, 19, WS_Y_WORK)
+    asm.ldr(2, 19, WS_MU2)
+    asm.ldr(3, 19, WS_ETA2)
+    asm.ldr(4, 19, WS_V_BUF)
+    asm.ldr(5, 19, WS_N_PAD)
+    asm.movz(6, 1)  # need_se = 1
+    asm.bl("_compute_park")
+    asm.cbz(0, "_err8")
+    asm.str_d(0, 19, WS_SCALARS + 3 * 8)  # park_alpha
+    asm.str_d(1, 19, WS_SCALARS + 4 * 8)  # park_lambda
+    asm.str_d(2, 19, WS_SCALARS + 5 * 8)  # park_se
 
     # --- Stage 5: Pregibon (1980) Link Test: Gamma-Log GLM of y on [1, eta2, eta2^2] ---
     asm.ldr(9, 19, WS_ETA2)
@@ -1043,8 +1042,17 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.faddp_d(23, 15)  # link_chi2
     asm.ldr_d(1, 19, WS_W_POS_TOT)
     asm.ldr_d_lit(2, c_three)
-    asm.fsub_d(1, 1, 2)
+    asm.fsub_d(1, 1, 2)  # w_pos_tot - 3
+    asm.ldr_d_lit(3, c_zero)
+    asm.fcmp_d(1, 3)
+    asm.b_cond("gt", "_lphi_den_ok")
+    asm.b("_err8")
+    asm.label("_lphi_den_ok")
     asm.fdiv_d(23, 23, 1)  # d23 = link_phi
+    asm.fcmp_d(23, 3)
+    asm.b_cond("gt", "_lphi_val_ok")
+    asm.b("_err8")
+    asm.label("_lphi_val_ok")
 
     # Solve link_L * e2_sol = [0, 0, 1]
     asm.ldr(20, 19, WS_SCRATCH)
@@ -1068,6 +1076,11 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(9, 20, 9)
     asm.ldr_d(0, 9, 16)  # inv_H[2,2]
     asm.fmul_d(0, 0, 23)
+    asm.ldr_d_lit(3, c_zero)
+    asm.fcmp_d(0, 3)
+    asm.b_cond("gt", "_lvar_ok")
+    asm.b("_err8")
+    asm.label("_lvar_ok")
     asm.fsqrt_d(0, 0)  # link_b2_se
     asm.str_d(0, 19, WS_SCALARS + 9 * 8)
     asm.ldr_d(1, 19, WS_SCALARS + 8 * 8)  # link_b2
@@ -1126,6 +1139,10 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mov_imm64(9, SC_AME)
     asm.add(9, 20, 9)
     asm.str(9, 21, 104)
+    asm.add_imm(9, 19, WS_CAT_GROUP)
+    asm.str(9, 21, 112)
+    asm.ldr(9, 19, WS_LINK_X)
+    asm.str(9, 21, 120)
 
     asm.mov(0, 21)
     asm.bl("_compute_ames")
@@ -1133,6 +1150,11 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(9, 20, 9)
     asm.ldr_d(0, 9, 0)
     asm.str_d(0, 19, WS_SCALARS + 12 * 8)  # pred_mean_y = ame[0]
+
+    # Zero-initialize diagnostic bootstrap slots [16..21]
+    asm.ldr_d_lit(0, c_zero)
+    for sc_i in range(16, 22):
+        asm.str_d(0, 19, WS_SCALARS + sc_i * 8)
 
     # --- Stage 7: Stratified-Cluster Rao-Wu PSU Resampling (B replicates) ---
     asm.ldr(22, 19, WS_B)
@@ -1431,8 +1453,95 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mov_imm64(9, SC_RAME)
     asm.add(9, 20, 9)
     asm.str(9, 21, 104)
+    asm.add_imm(9, 19, WS_CAT_GROUP)
+    asm.str(9, 21, 112)
+    asm.ldr(9, 19, WS_LINK_X)
+    asm.str(9, 21, 120)
     asm.mov(0, 21)
     asm.bl("_compute_ames")
+
+    # 7g2. Replicate Modified Park slope (WS_ETA2 & WS_MU2 are ALREADY fresh from 7f/7g!)
+    asm.ldr(0, 19, WS_WPOS_ACT)
+    asm.ldr(1, 19, WS_Y_ACT)
+    asm.ldr(2, 19, WS_MU2)
+    asm.ldr(3, 19, WS_ETA2)
+    asm.ldr(4, 19, WS_V_BUF)
+    asm.mov(5, 25)  # n_act_even
+    asm.movz(6, 0)  # need_se = 0
+    asm.bl("_compute_park")
+    asm.cbz(0, "_err8")
+    # Store r_park_lambda (d1) directly into boot_store[(3*P)*B + rep]
+    asm.ldr(9, 19, WS_BOOT_STORE)
+    asm.add(10, 27, 27)
+    asm.add(10, 10, 27)  # 3*P
+    asm.mul(10, 10, 22)  # 3*P*B
+    asm.add(10, 10, 23)  # + rep
+    asm.str_d_reg_lsl3(1, 9, 10)
+
+    # 7g3. Replicate Pregibon Link Test quadratic coefficient (warm-started from full link_beta!)
+    asm.ldr(9, 19, WS_ETA2)
+    asm.ldr(10, 19, WS_LINK_X)
+    asm.ldr(11, 19, WS_N_PAD)
+    asm.lsl_imm(12, 11, 3)  # stride_bytes = N_pad * 8
+    asm.add(13, 10, 12)  # col 1
+    asm.add(14, 13, 12)  # col 2
+    asm.lsr_imm(11, 25, 1)  # n_act_even / 2
+    asm.ldr_q_lit(1, c_one2)
+    rlx_loop = "_rlx_loop"
+    asm.label(rlx_loop)
+    asm.ldr_q_post(0, 9, 16)
+    asm.str_q_post(1, 10, 16)
+    asm.str_q_post(0, 13, 16)
+    asm.fmul_2d(2, 0, 0)
+    asm.str_q_post(2, 14, 16)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", rlx_loop)
+
+    asm.mov_imm64(9, SC_LINK_BETA)
+    asm.add(9, 20, 9)
+    asm.mov_imm64(10, SC_RLINK_BETA)
+    asm.add(10, 20, 10)
+    for lb_off in (0, 8, 16):
+        asm.ldr(11, 9, lb_off)
+        asm.str(11, 10, lb_off)
+
+    asm.ldr(9, 19, WS_LINK_X)
+    asm.str(9, 21, 0)
+    asm.ldr(9, 19, WS_Y_ACT)
+    asm.str(9, 21, 8)
+    asm.ldr(9, 19, WS_LNY_ACT)
+    asm.str(9, 21, 16)
+    asm.ldr(9, 19, WS_WPOS_ACT)
+    asm.str(9, 21, 24)
+    asm.str(25, 21, 32)  # n_act_even
+    asm.ldr(9, 19, WS_N_PAD)
+    asm.str(9, 21, 40)  # stride = N_pad
+    asm.movz(9, 3)
+    asm.str(9, 21, 48)
+    asm.str(10, 21, 56)  # rlink_beta
+    asm.ldr(9, 19, WS_V_BUF)
+    asm.str(9, 21, 64)
+    asm.ldr(9, 19, WS_R_BUF)
+    asm.str(9, 21, 72)
+    asm.ldr(9, 19, WS_VX_TMP)
+    asm.str(9, 21, 80)
+    asm.str(20, 21, 88)
+    asm.movz(9, 0)
+    asm.str(9, 21, 96)
+    asm.mov(0, 21)
+    asm.bl("_fit_gamma_log_irls")
+    asm.cbz(0, "_err8")
+    # Store rlink_beta[2] directly into boot_store[(3*P + 1)*B + rep]
+    asm.mov_imm64(10, SC_RLINK_BETA)
+    asm.add(10, 20, 10)
+    asm.ldr_d(0, 10, 16)
+    asm.ldr(9, 19, WS_BOOT_STORE)
+    asm.add(11, 27, 27)
+    asm.add(11, 11, 27)
+    asm.add_imm(11, 11, 1)  # 3*P + 1
+    asm.mul(11, 11, 22)  # (3*P+1)*B
+    asm.add(11, 11, 23)  # + rep
+    asm.str_d_reg_lsl3(0, 9, 11)
 
     # 7h. Store rb1, rb2, rame into boot_store[(block*P + p)*B + rep]
     asm.ldr(9, 19, WS_BOOT_STORE)
@@ -1465,22 +1574,22 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add_imm(23, 23, 1)
     asm.b(boot_rep)
 
-    # 7i. Summarize all 3*P bootstrap columns directly into out_buf + 192 + 3*P*8 ..
+    # 7i. Summarize all 3*P bootstrap columns directly into out_buf + 240 + 3*P*8 ..
     asm.label("_boot_summarize")
     asm.ldr(24, 19, WS_P)
     asm.ldr(25, 19, WS_BOOT_STORE)
     asm.ldr(26, 19, WS_OUT_BUF)
-    asm.add_imm(26, 26, 192)
+    asm.add_imm(26, 26, 240)
     asm.lsl_imm(27, 24, 3)  # P * 8 bytes
     # Out offsets for blocks 0 (beta1), 1 (beta2), 2 (ame):
-    # block b_idx starts at out_buf + 192 + (3 + 3*b_idx) * P * 8
+    # block b_idx starts at out_buf + 240 + (3 + 3*b_idx) * P * 8
     # se = base, lo = base + P*8, hi = base + 2*P*8
     asm.movz(20, 0)  # b_idx = 0..2
     bs_blk = "_bs_blk"
     bs_p = "_bs_p"
     asm.label(bs_blk)
     asm.cmp_imm(20, 3)
-    asm.b_cond("hs", "_boot_done")
+    asm.b_cond("hs", "_boot_diag_sum")
     asm.movz(21, 0)  # p = 0
     asm.label(bs_p)
     asm.cmp(21, 24)
@@ -1492,7 +1601,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.lsl_imm(9, 9, 3)
     asm.add(0, 25, 9)  # arr
     asm.mov(1, 22)  # B
-    # dst base = (out_buf + 192) + (3 + 3*b_idx)*P*8 + p*8
+    # dst base = (out_buf + 240) + (3 + 3*b_idx)*P*8 + p*8
     asm.add(10, 20, 20)
     asm.add(10, 10, 20)
     asm.add_imm(10, 10, 3)  # 3 + 3*b_idx
@@ -1509,6 +1618,31 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add_imm(20, 20, 1)
     asm.b(bs_blk)
 
+    # Summarize Park lambda (col 3*P) and Pregibon link_b2 (col 3*P+1) into WS_SCALARS[16..21]
+    asm.label("_boot_diag_sum")
+    asm.add(9, 24, 24)
+    asm.add(9, 9, 24)  # 3*P
+    asm.mul(9, 9, 22)
+    asm.lsl_imm(9, 9, 3)
+    asm.add(0, 25, 9)  # park col
+    asm.mov(1, 22)
+    asm.add_imm(2, 19, WS_SCALARS + 16 * 8)
+    asm.add_imm(3, 19, WS_SCALARS + 17 * 8)
+    asm.add_imm(4, 19, WS_SCALARS + 18 * 8)
+    asm.bl("_summarize_boot")
+
+    asm.add(9, 24, 24)
+    asm.add(9, 9, 24)
+    asm.add_imm(9, 9, 1)  # 3*P + 1
+    asm.mul(9, 9, 22)
+    asm.lsl_imm(9, 9, 3)
+    asm.add(0, 25, 9)  # link_b2 col
+    asm.mov(1, 22)
+    asm.add_imm(2, 19, WS_SCALARS + 19 * 8)
+    asm.add_imm(3, 19, WS_SCALARS + 20 * 8)
+    asm.add_imm(4, 19, WS_SCALARS + 21 * 8)
+    asm.bl("_summarize_boot")
+
     asm.label("_boot_done")
 
     # =========================================================================
@@ -1521,7 +1655,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(9, 19, WS_TICKS)
 
     # =========================================================================
-    # SERIALIZE TWPMOT01 OUTPUT & TOCTOU-FREE WRITE
+    # SERIALIZE TWPMOT02 OUTPUT, VALIDATE ALL FINITE (0x7FF), & TOCTOU-FREE WRITE
     # =========================================================================
     asm.ldr(20, 19, WS_OUT_BUF)
     asm.mov_imm64(9, MAGIC_OUT)
@@ -1541,10 +1675,10 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(9, 19, WS_N_POS)
     asm.str(9, 20, 56)
 
-    # Copy 16 scalar diagnostics (WS_SCALARS -> out_buf + 64)
+    # Copy 22 scalar diagnostics (WS_SCALARS -> out_buf + 64)
     asm.add_imm(9, 19, WS_SCALARS)
     asm.add_imm(10, 20, 64)
-    asm.movz(11, 16)
+    asm.movz(11, 22)
     cp_sc = "_cp_sc"
     asm.label(cp_sc)
     asm.ldr_post(12, 9, 8)
@@ -1552,10 +1686,10 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.subs_imm(11, 11, 1)
     asm.b_cond("ne", cp_sc)
 
-    # Copy beta1, beta2, ame -> out_buf + 192
+    # Copy beta1, beta2, ame -> out_buf + 240
     asm.ldr(21, 19, WS_SCRATCH)
     asm.ldr(22, 19, WS_P)
-    asm.add_imm(10, 20, 192)
+    asm.add_imm(10, 20, 240)
     for sc_off, tag in ((SC_BETA1, "o1"), (SC_BETA2, "o2"), (SC_AME, "o3")):
         asm.mov_imm64(9, sc_off)
         asm.add(9, 21, 9)
@@ -1567,10 +1701,24 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
         asm.subs_imm(11, 11, 1)
         asm.b_cond("ne", cp_v)
 
+    # Mandatory post-compute IEEE-754 0x7FF finiteness sweep over ALL 22 + 12*P output doubles!
+    # Runs BEFORE opening output file so degenerate outputs NEVER touch disk (exit 8).
+    asm.mov_imm64(15, 0x7FF0000000000000)
+    asm.add_imm(9, 20, 64)
+    asm.movz(10, 12)
+    asm.mul(11, 22, 10)
+    asm.add_imm(11, 11, 22)  # total_doubles = 22 + 12*P
+    out_fin = "_out_fin"
+    asm.label(out_fin)
+    asm.ldr_post(12, 9, 8)
+    _emit_check_f64_finite_reg(asm, 12, "_err8", 15)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", out_fin)
+
     # Write output file with TOCTOU-free (st_dev, st_ino) guard before ftruncate
     asm.movz(9, 96)
     asm.mul(2, 22, 9)
-    asm.add_imm(2, 2, 192)  # total_len = 192 + 12*P*8
+    asm.add_imm(2, 2, 240)  # total_len = 240 + 12*P*8
     asm.ldr(0, 19, WS_OUT_PATH)
     asm.mov(1, 20)
     asm.ldr(3, 19, WS_IN_DEV)
@@ -1608,7 +1756,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     # SUBROUTINES
     # =========================================================================
     emit_streq_subroutine(asm)
-    emit_open_lseek_mmap_ro_subroutine(asm)
+    emit_open_read_private_subroutine(asm)
     emit_write_file_no_alias_subroutine(asm)
     emit_print_f64_subroutine(asm)
     emit_print_u64_subroutine(asm)
@@ -1623,6 +1771,7 @@ def build_twopm_binary(out_path: pathlib.Path | None = None) -> dict:
     emit_eval_gamma_dev_and_r(asm, exp_labels)
     emit_fit_logit_irls(asm)
     emit_fit_gamma_log_irls(asm)
+    emit_compute_park(asm)
     emit_compute_ames(asm, exp_labels)
     emit_heapsort_and_summarize_boot(asm)
 

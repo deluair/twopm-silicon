@@ -2,12 +2,14 @@
 
 Zero libm, zero libc:
   - `exp_2d` (subroutine & hoisted inline): 2-wide IEEE-754 FP64 exp(x) using exact
-    Cody-Waite ln(2) range reduction, degree-12 Horner polynomial in NEON `fmla.2d`,
-    and IEEE-754 exponent bit-shift (`shl.2d #52`). Relative error <= 3.2e-16 across [-700, 700].
-  - `ln_2d` (branch-free subroutine): 2-wide IEEE-754 FP64 ln(x) for positive finite x > 0
-    using sqrt(1/2) mantissa centering (`0x3FE6A09E667F3BCD`), `sub.2d` / `sshr.2d #52` /
+    Cody-Waite ln(2) range reduction (inputs clamped to [-700, 700]), degree-12 Horner
+    polynomial in NEON `fmla.2d`, and IEEE-754 exponent bit-shift (`shl.2d #52`).
+    Relative error <= 3.2e-16 across [-700, 700].
+  - `ln_2d` (branch-free subroutine): 2-wide IEEE-754 FP64 ln(x) for ALL positive finite x > 0
+    including IEEE-754 subnormals (`[5e-324, 1.797e+308]`) via branchless `2^54` subnormal
+    normalization, sqrt(1/2) mantissa centering (`0x3FE6A09E667F3BCD`), `sub.2d` / `sshr.2d #52` /
     `and.16b` / `add.2d` / `scvtf.2d`, degree-19 odd Taylor series in z = (m-1)/(m+1) via
-    `fmla.2d`, and exact Cody-Waite ln(2). Relative error <= 3.8e-16 across [1e-300, 1e+300].
+    `fmla.2d`, and exact Cody-Waite ln(2). Relative error <= 3.9e-16 across [5e-324, 1e+308].
 """
 
 from __future__ import annotations
@@ -129,10 +131,19 @@ def emit_exp_2d_subroutine(
 
 
 def emit_ln_2d_subroutine(asm: Arm64Asm, fn_label: str = "_ln_2d") -> None:
-    """Branch-free 128-bit NEON FP64 subroutine: v0.2d = ln(v0.2d) for positive finite inputs.
+    """Branch-free 128-bit NEON FP64 subroutine: v0.2d = ln(v0.2d) for all positive finite x > 0.
 
+    Handles IEEE-754 FP64 subnormals (`x < 2^-1022`, down to `5e-324`) via branchless `2^54`
+    normalization and `-54` exponent bias adjustment with <= 2 ULP accuracy.
     Zero branches, zero GP registers modified; clobbers v0..v6 only (preserves v7..v31 & GP).
     """
+    c_dbl_min = asm.add_rodata(
+        f"{fn_label}_dbl_min", struct.pack("<QQ", 0x0010000000000000, 0x0010000000000000), align=16
+    )
+    c_pow2_54 = asm.add_f64x2_const(f"{fn_label}_pow2_54", float(1 << 54))
+    c_sub_k = asm.add_rodata(
+        f"{fn_label}_sub_k", struct.pack("<qq", -54, -54), align=16
+    )
     c_magic = asm.add_rodata(
         f"{fn_label}_magic", struct.pack("<QQ", 0x3FE6A09E667F3BCD, 0x3FE6A09E667F3BCD), align=16
     )
@@ -148,6 +159,15 @@ def emit_ln_2d_subroutine(asm: Arm64Asm, fn_label: str = "_ln_2d") -> None:
     ]
 
     asm.label(fn_label)
+    # Branchless subnormal normalization: if x < 2^-1022, multiply by 2^54 and subtract 54 from k
+    asm.ldr_q_lit(1, c_dbl_min)
+    asm.fcmgt_2d(6, 1, 0)  # v6 = (2^-1022 > x) = is_subnormal mask
+    asm.ldr_q_lit(2, c_pow2_54)
+    asm.ldr_q_lit(3, c_one)
+    asm.orr_v16b(1, 6, 6)
+    asm.bsl_16b(1, 2, 3)  # v1 = is_sub ? 2^54 : 1.0
+    asm.fmul_2d(0, 0, 1)  # v0 = normalized x
+
     asm.ldr_q_lit(1, c_magic)
     asm.ldr_q_lit(2, c_mask)
 
@@ -155,6 +175,12 @@ def emit_ln_2d_subroutine(asm: Arm64Asm, fn_label: str = "_ln_2d") -> None:
     asm.sshr_2d_imm(4, 3, 52)
     asm.and_v16b(3, 3, 2)
     asm.add_2d(0, 3, 1)
+
+    # Apply -54 exponent correction on subnormal lanes (v6 holds is_sub mask)
+    asm.ldr_q_lit(5, c_sub_k)
+    asm.movi_v16b(1, 0)
+    asm.bsl_16b(6, 5, 1)  # v6 = is_sub ? -54 : 0
+    asm.add_2d(4, 4, 6)  # k += (is_sub ? -54 : 0)
 
     asm.ldr_q_lit(1, c_one)
     asm.fsub_2d(2, 0, 1)

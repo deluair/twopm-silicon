@@ -78,11 +78,22 @@ def render_header(out_jpg: pathlib.Path) -> None:
     ax.text(
         (px0 + px1) / 2.0,
         py0 - 0.25,
-        r"Annual Medical Expenditure $Y$  (Part 1 Logit  ×  Part 2 Gamma-Log)",
+        r"Schematic Illustration: Two-Part Density $Y$  (Part 1 Logit  ×  Part 2 Gamma-Log)",
         ha="center",
         va="top",
-        fontsize=8.2,
+        fontsize=8.0,
         color="#64748B",
+    )
+    ax.text(
+        px1,
+        py1 + 0.06,
+        "Illustrative schematic curves (not empirical KDE)",
+        ha="right",
+        va="bottom",
+        fontsize=7.1,
+        style="italic",
+        color="#64748B",
+        zorder=6,
     )
 
     # Left-hand typography

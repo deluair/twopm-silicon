@@ -11,7 +11,8 @@ zero unordered b.lt/b.le after fcmp):
   - _eval_gamma_dev_and_r(...)                                       [zero-division exp_2d(-eta)]
   - _fit_logit_irls(...)                                             [damped Newton-Raphson IRLS]
   - _fit_gamma_log_irls(...)                                         [Gamma-Log IRLS, single Cholesky]
-  - _compute_ames(...)                                               [continuous + discrete 0->1 AMEs]
+  - _compute_park(...)                                               [vectorized NEON Modified Park]
+  - _compute_ames(...)                                               [cont + bin + cat-group AMEs]
   - _heapsort_f64(arr, n) & _summarize_boot(arr, B, se, lo, hi)      [exact ddof=1 SD + 95% CIs]
 """
 
@@ -1210,7 +1211,7 @@ def emit_fit_gamma_log_irls(asm: Arm64Asm, fn_label: str = "_fit_gamma_log_irls"
     asm.movz(24, 1)  # it = 1
     it_loop = f"{fn_label}_it_loop"
     asm.label(it_loop)
-    asm.cmp_imm(24, 50)
+    asm.cmp_imm(24, 150)
     asm.b_cond("hi", fail_lbl)
 
     # g = X^T * r_buf -> scratch_mat + 16384
@@ -1351,15 +1352,201 @@ def emit_fit_gamma_log_irls(asm: Arm64Asm, fn_label: str = "_fit_gamma_log_irls"
     asm.ret()
 
 
+def emit_compute_park(asm: Arm64Asm, fn_label: str = "_compute_park") -> None:
+    """Vectorized NEON .2d Manning-Mullahy (2001) Modified Park Test: WLS ln((y-mu)^2) on [1, eta2].
+
+    Input:
+      x0 = w_pos_ptr, x1 = y_ptr, x2 = mu2_ptr, x3 = eta2_ptr, x4 = zy_buf,
+      x5 = N_even, x6 = need_se (0 = lambda only for bootstrap, 1 = alpha + lambda + se)
+    Output:
+      x0 = 1 if valid (d0 = park_alpha, d1 = park_lambda, d2 = park_se), 0 if degenerate/non-finite.
+    Preserves x19-x28, FP, LR.
+    """
+    c_zero2 = asm.add_f64x2_const(f"{fn_label}_zero2", 0.0)
+    c_one2 = asm.add_f64x2_const(f"{fn_label}_one2", 1.0)
+    c_zero = asm.add_f64_const(f"{fn_label}_zero", 0.0)
+    c_two = asm.add_f64_const(f"{fn_label}_two", 2.0)
+    c_three = asm.add_f64_const(f"{fn_label}_three", 3.0)
+
+    asm.label(fn_label)
+    asm.stp_pre(FP, LR, SP, -16)
+
+    fail_lbl = f"{fn_label}_fail"
+    asm.ldr_q_lit(14, c_zero2)
+    asm.ldr_q_lit(15, c_one2)
+    for vr in range(16, 22):
+        asm.movi_v16b(vr, 0)  # v16=sw, v17=sx, v18=sy, v19=sxx, v20=sxy, v21=n_ok
+
+    asm.mov(9, 0)  # w_pos
+    asm.mov(10, 1)  # y
+    asm.mov(11, 2)  # mu2
+    asm.mov(12, 3)  # eta2
+    asm.mov(13, 4)  # zy_buf
+    asm.lsr_imm(14, 5, 1)  # pairs = N_even / 2
+
+    p1_loop = f"{fn_label}_p1"
+    asm.label(p1_loop)
+    asm.ldr_q_post(7, 9, 16)  # wp
+    asm.ldr_q_post(8, 10, 16)  # y
+    asm.ldr_q_post(9, 11, 16)  # mu2
+    asm.ldr_q_post(10, 12, 16)  # zx = eta2
+
+    asm.fsub_2d(11, 8, 9)  # diff = y - mu2
+    asm.fmul_2d(11, 11, 11)  # r2 = diff^2
+    asm.fcmgt_2d(12, 7, 14)  # wp > 0
+    asm.fcmgt_2d(13, 11, 14)  # r2 > 0
+    asm.and_v16b(12, 12, 13)  # v12 = ok mask
+
+    asm.orr_v16b(0, 12, 12)
+    asm.bsl_16b(0, 11, 15)  # v0 = ok ? r2 : 1.0
+    asm.bl("_ln_2d")  # v0 = zy (preserves v7..v31 & GP!)
+    asm.str_q_post(0, 13, 16)  # save zy into zy_buf
+
+    asm.orr_v16b(1, 12, 12)
+    asm.bsl_16b(1, 7, 14)  # v1 = zw = ok ? wp : 0.0
+    asm.bsl_16b(12, 15, 14)  # v12 = ok ? 1.0 : 0.0
+
+    asm.fadd_2d(16, 16, 1)  # sw
+    asm.fadd_2d(21, 21, 12)  # n_ok
+    asm.fmla_2d(17, 1, 10)  # sx += zw * zx
+    asm.fmla_2d(18, 1, 0)  # sy += zw * zy
+    asm.fmul_2d(2, 1, 10)  # zw * zx
+    asm.fmla_2d(19, 2, 10)  # sxx += zw * zx^2
+    asm.fmla_2d(20, 2, 0)  # sxy += zw * zx * zy
+
+    asm.subs_imm(14, 14, 1)
+    asm.b_cond("ne", p1_loop)
+
+    # Horizontal reductions
+    asm.faddp_d(16, 16)  # sw
+    asm.faddp_d(17, 17)  # sx
+    asm.faddp_d(18, 18)  # sy
+    asm.faddp_d(19, 19)  # sxx
+    asm.faddp_d(20, 20)  # sxy
+    asm.faddp_d(21, 21)  # n_ok
+
+    asm.ldr_d_lit(7, c_zero)
+    asm.fcmp_d(16, 7)
+    asm.b_cond("gt", f"{fn_label}_sw_ok")
+    asm.b(fail_lbl)
+    asm.label(f"{fn_label}_sw_ok")
+
+    asm.fdiv_d(1, 17, 16)  # xbar = sx / sw
+    asm.fdiv_d(2, 18, 16)  # ybar = sy / sw
+    asm.fmul_d(3, 16, 1)  # sw * xbar
+    asm.fmsub_d(22, 3, 1, 19)  # sxx_c = sxx - sw*xbar^2
+    asm.fmsub_d(5, 3, 2, 20)  # sxy_c = sxy - sw*xbar*ybar
+
+    asm.fmov_d(0, 22)
+    _emit_is_finite_d0(asm, fail_lbl, 9, 10)
+    asm.fcmp_d(22, 7)
+    asm.b_cond("gt", f"{fn_label}_sxx_ok")
+    asm.b(fail_lbl)
+    asm.label(f"{fn_label}_sxx_ok")
+
+    asm.fdiv_d(23, 5, 22)  # d23 = park_lambda
+    asm.fmsub_d(24, 23, 1, 2)  # d24 = park_alpha = ybar - lambda * xbar
+
+    asm.fmov_d(0, 23)
+    _emit_is_finite_d0(asm, fail_lbl, 9, 10)
+    asm.fmov_d(0, 24)
+    _emit_is_finite_d0(asm, fail_lbl, 9, 10)
+
+    # If need_se == 0, return immediately with (alpha, lambda, 0.0)
+    asm.cbnz(6, f"{fn_label}_do_se")
+    asm.fmov_d(0, 24)
+    asm.fmov_d(1, 23)
+    asm.fmov_d(2, 7)
+    asm.movz(0, 1)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    # Pass 2: vectorized NEON RSS & park_se
+    asm.label(f"{fn_label}_do_se")
+    asm.ldr_d_lit(8, c_three)
+    asm.fcmp_d(21, 8)
+    asm.b_cond("ge", f"{fn_label}_nok_ok")
+    asm.b(fail_lbl)
+    asm.label(f"{fn_label}_nok_ok")
+
+    asm.dup_2d_elem0(25, 24)  # alpha_v
+    asm.dup_2d_elem0(26, 23)  # lambda_v
+    asm.movi_v16b(27, 0)  # rss_v
+
+    asm.mov(9, 0)  # w_pos
+    asm.mov(10, 1)  # y
+    asm.mov(11, 2)  # mu2
+    asm.mov(12, 3)  # eta2
+    asm.mov(13, 4)  # zy_buf
+    asm.lsr_imm(15, 5, 1)  # pairs
+
+    p2_loop = f"{fn_label}_p2"
+    asm.label(p2_loop)
+    asm.ldr_q_post(7, 9, 16)  # wp
+    asm.ldr_q_post(8, 10, 16)  # y
+    asm.ldr_q_post(9, 11, 16)  # mu2
+    asm.ldr_q_post(10, 12, 16)  # zx
+    asm.ldr_q_post(0, 13, 16)  # zy
+
+    asm.fsub_2d(11, 8, 9)
+    asm.fmul_2d(11, 11, 11)  # r2
+    asm.fcmgt_2d(12, 7, 14)  # wp > 0
+    asm.fcmgt_2d(13, 11, 14)  # r2 > 0
+    asm.and_v16b(12, 12, 13)  # ok
+    asm.bsl_16b(12, 7, 14)  # zw = ok ? wp : 0.0
+
+    asm.orr_v16b(4, 25, 25)  # alpha_v
+    asm.fmla_2d(4, 26, 10)  # alpha + lambda * zx
+    asm.fsub_2d(4, 0, 4)  # e = zy - (alpha + lambda * zx)
+    asm.fmul_2d(4, 4, 4)  # e^2
+    asm.fmla_2d(27, 12, 4)  # rss_v += zw * e^2
+
+    asm.subs_imm(15, 15, 1)
+    asm.b_cond("ne", p2_loop)
+
+    asm.faddp_d(0, 27)  # rss
+    _emit_is_finite_d0(asm, fail_lbl, 9, 10)
+    asm.ldr_d_lit(7, c_zero)
+    asm.fcmp_d(0, 7)
+    asm.b_cond("ge", f"{fn_label}_rss_ok")
+    asm.b(fail_lbl)
+    asm.label(f"{fn_label}_rss_ok")
+
+    asm.ldr_d_lit(8, c_two)
+    asm.fsub_d(1, 21, 8)  # n_ok - 2
+    asm.fdiv_d(0, 0, 1)
+    asm.fdiv_d(0, 0, 22)  # / sxx_c
+    asm.fsqrt_d(0, 0)  # d0 = park_se
+    _emit_is_finite_d0(asm, fail_lbl, 9, 10)
+
+    asm.fmov_d(2, 0)  # d2 = park_se
+    asm.fmov_d(0, 24)  # d0 = park_alpha
+    asm.fmov_d(1, 23)  # d1 = park_lambda
+    asm.movz(0, 1)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.label(fail_lbl)
+    asm.movz(0, 0)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
 def emit_compute_ames(
     asm: Arm64Asm, exp_labels: dict[str, str], fn_label: str = "_compute_ames"
 ) -> None:
-    """Single-division NEON .2d Combined Unconditional AMEs (continuous + discrete 0->1).
+    """NEON .2d Combined Unconditional AMEs (continuous + standalone binary + categorical groups).
 
-    Input (struct pointer in x0 holding 13 uint64 fields):
+    For mutually exclusive categorical groups (`cat_group[k] = g > 0`), evaluates each target
+    level `k` against the true reference category (setting target = 1 and ALL siblings in group
+    `g` = 0, contrasted against ALL indicators in group `g` = 0), sharing `(q_ref, mu_ref, ey_ref)`
+    across all members of group `g`.
+
+    Input (struct pointer in x0 holding 16 uint64 fields):
       [0]=X_col, [8]=w_ptr, [16]=N_even, [24]=stride, [32]=P, [40]=bin_mask,
       [48]=beta1_ptr, [56]=beta2_ptr, [64]=eta1_buf, [72]=eta2_buf,
-      [80]=q_buf, [88]=mu_buf, [96]=ey_buf, [104]=ame_out
+      [80]=q_buf, [88]=mu_buf, [96]=ey_buf, [104]=ame_out,
+      [112]=cat_group_ptr (32 bytes), [120]=ref_buf_3n (3 * stride * 8 bytes)
     Preserves x19-x28, FP, LR.
     """
     c_one2 = asm.add_f64x2_const(f"{fn_label}_one2", 1.0)
@@ -1370,14 +1557,17 @@ def emit_compute_ames(
     asm.stp_pre(20, 21, SP, -16)
     asm.stp_pre(22, 23, SP, -16)
     asm.stp_pre(24, 25, SP, -16)
-    asm.sub_imm(SP, SP, 16)  # [SP+0] = w_tot
+    asm.stp_pre(26, 27, SP, -16)
+    asm.sub_imm(SP, SP, 16)  # [SP+0] = w_tot, [SP+8] = saved x28
+    asm.str(28, SP, 8)
 
     asm.mov(20, 0)  # args struct
     asm.ldr(21, 20, 16)  # N_even
     asm.ldr(22, 20, 24)  # stride
     asm.lsl_imm(22, 22, 3)  # col_bytes = stride * 8
     asm.ldr(23, 20, 32)  # P
-    asm.ldr(24, 20, 40)  # bin_mask
+    asm.ldr(24, 20, 40)  # bin_mask (unshifted)
+    asm.movz(26, 0)  # done_groups bitmask
 
     # Pass 0: precompute q = exp(-eta1), mu = exp(eta2), ey = mu / (1 + q), w_tot, sum_ey
     emit_exp_2d_preload_regs(asm, exp_labels)  # v14 = 1.0
@@ -1425,8 +1615,10 @@ def emit_compute_ames(
     asm.movz(25, 1)
     k_loop = f"{fn_label}_k_loop"
     k_bin = f"{fn_label}_k_bin"
+    k_cat = f"{fn_label}_k_cat"
     k_cont = f"{fn_label}_k_cont"
     k_store = f"{fn_label}_k_store"
+    k_next = f"{fn_label}_k_next"
     done_lbl = f"{fn_label}_done"
 
     asm.label(k_loop)
@@ -1434,10 +1626,14 @@ def emit_compute_ames(
     asm.b_cond("hs", done_lbl)
 
     # Check bit k of bin_mask: (bin_mask >> k) & 1
-    # Shift bin_mask right by k using lsr variable? Simpler: keep shifted mask in x24!
-    # Wait: x24 holds bin_mask; shift right by 1 each iteration starting from bit 1!
-    asm.lsr_imm(24, 24, 1)
-    asm.tbnz(24, 0, k_bin)
+    asm.lsrv(9, 24, 25)
+    asm.tbz(9, 0, k_cont)
+
+    # Binary covariate: check cat_group[k]
+    asm.ldr(9, 20, 112)  # cat_group_ptr
+    asm.ldrb_reg(27, 9, 25)  # g = cat_group[k]
+    asm.cbnz(27, k_cat)
+    asm.b(k_bin)
 
     # Continuous covariate AME: me = ey * (b2 + (q / (1 + q)) * b1)
     asm.label(k_cont)
@@ -1469,7 +1665,7 @@ def emit_compute_ames(
     asm.b_cond("ne", cont_loop)
     asm.b(k_store)
 
-    # Binary 0->1 finite-difference AME (1 fdiv.2d per pair!)
+    # Standalone binary 0->1 finite-difference AME (1 fdiv.2d per pair!)
     asm.label(k_bin)
     asm.ldr(9, 20, 48)  # beta1
     asm.ldr_d_reg_lsl3(0, 9, 25)
@@ -1543,11 +1739,166 @@ def emit_compute_ames(
     asm.fdiv_d(0, 0, 1)
     asm.ldr(9, 20, 104)
     asm.str_d_reg_lsl3(0, 9, 25)
+    asm.b(k_next)
+
+    # Mutually exclusive categorical group g (x27): compute ALL members j >= k in group g!
+    asm.label(k_cat)
+    asm.lsrv(9, 26, 27)
+    asm.tbnz(9, 0, k_next)  # group g already computed
+    asm.movz(9, 1)
+    asm.lslv(9, 9, 27)
+    asm.orr_reg(26, 26, 9)  # mark group g done
+
+    # Step A: copy q_buf -> q_ref (ref_buf_3n) and mu_buf -> mu_ref (ref_buf_3n + col_bytes)
+    asm.ldr(9, 20, 80)  # q_buf
+    asm.ldr(10, 20, 88)  # mu_buf
+    asm.ldr(11, 20, 120)  # q_ref
+    asm.add(12, 11, 22)  # mu_ref
+    asm.lsr_imm(13, 21, 1)
+    cat_cp = f"{fn_label}_cat_cp"
+    asm.label(cat_cp)
+    asm.ldr_q_post(0, 9, 16)
+    asm.str_q_post(0, 11, 16)
+    asm.ldr_q_post(1, 10, 16)
+    asm.str_q_post(1, 12, 16)
+    asm.subs_imm(13, 13, 1)
+    asm.b_cond("ne", cat_cp)
+
+    # Step B: for each j in k..P-1 with cat_group[j] == g, clear dummy j from (q_ref, mu_ref)
+    asm.mov(28, 25)  # j = k
+    cat_b_loop = f"{fn_label}_cat_b"
+    cat_b_next = f"{fn_label}_cat_bn"
+    cat_c_start = f"{fn_label}_cat_c"
+    asm.label(cat_b_loop)
+    asm.cmp(28, 23)
+    asm.b_cond("hs", cat_c_start)
+    asm.ldr(9, 20, 112)
+    asm.ldrb_reg(9, 9, 28)
+    asm.cmp(9, 27)
+    asm.b_cond("ne", cat_b_next)
+
+    asm.ldr(9, 20, 48)  # beta1
+    asm.ldr_d_reg_lsl3(0, 9, 28)
+    asm.dup_2d_elem0(0, 0)
+    asm.bl("_exp_2d")
+    asm.orr_v16b(16, 0, 0)  # v16 = exp(+b1j)
+
+    asm.ldr(9, 20, 56)  # beta2
+    asm.ldr_d_reg_lsl3(0, 9, 28)
+    asm.fneg_d(0, 0)
+    asm.dup_2d_elem0(0, 0)
+    asm.bl("_exp_2d")
+    asm.orr_v16b(17, 0, 0)  # v17 = exp(-b2j)
+
+    asm.ldr_q_lit(18, c_half2)
+    asm.ldr(9, 20, 0)  # X_col
+    asm.mul(10, 28, 22)
+    asm.add(9, 9, 10)  # xj_ptr
+    asm.ldr(10, 20, 120)  # q_ref
+    asm.add(11, 10, 22)  # mu_ref
+    asm.lsr_imm(12, 21, 1)
+    cat_bi = f"{fn_label}_cat_bi"
+    asm.label(cat_bi)
+    asm.ldr_q_post(0, 9, 16)  # xj
+    asm.ldr_q(1, 10, 0)  # qr
+    asm.ldr_q(2, 11, 0)  # mr
+    asm.fcmgt_2d(3, 0, 18)  # is1
+    asm.fmul_2d(4, 1, 16)  # qr * exp(+b1j)
+    asm.orr_v16b(5, 3, 3)
+    asm.bsl_16b(5, 4, 1)
+    asm.str_q_post(5, 10, 16)
+    asm.fmul_2d(4, 2, 17)  # mr * exp(-b2j)
+    asm.bsl_16b(3, 4, 2)
+    asm.str_q_post(3, 11, 16)
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", cat_bi)
+
+    asm.label(cat_b_next)
+    asm.add_imm(28, 28, 1)
+    asm.b(cat_b_loop)
+
+    # Step C: ey_ref = mu_ref / (1 + q_ref)
+    asm.label(cat_c_start)
+    asm.ldr_q_lit(18, c_one2)
+    asm.ldr(10, 20, 120)  # q_ref
+    asm.add(11, 10, 22)  # mu_ref
+    asm.add(12, 11, 22)  # ey_ref
+    asm.lsr_imm(13, 21, 1)
+    cat_ci = f"{fn_label}_cat_ci"
+    asm.label(cat_ci)
+    asm.ldr_q_post(0, 10, 16)
+    asm.ldr_q_post(1, 11, 16)
+    asm.fadd_2d(0, 18, 0)
+    asm.fdiv_2d(1, 1, 0)
+    asm.str_q_post(1, 12, 16)
+    asm.subs_imm(13, 13, 1)
+    asm.b_cond("ne", cat_ci)
+
+    # Step D: for each j in k..P-1 with cat_group[j] == g, compute AME(j vs ref)
+    asm.mov(28, 25)  # j = k
+    cat_d_loop = f"{fn_label}_cat_d"
+    cat_d_next = f"{fn_label}_cat_dn"
+    asm.label(cat_d_loop)
+    asm.cmp(28, 23)
+    asm.b_cond("hs", k_next)
+    asm.ldr(9, 20, 112)
+    asm.ldrb_reg(9, 9, 28)
+    asm.cmp(9, 27)
+    asm.b_cond("ne", cat_d_next)
+
+    asm.ldr(9, 20, 48)  # beta1
+    asm.ldr_d_reg_lsl3(0, 9, 28)
+    asm.fneg_d(0, 0)
+    asm.dup_2d_elem0(0, 0)
+    asm.bl("_exp_2d")
+    asm.orr_v16b(16, 0, 0)  # v16 = exp(-b1j)
+
+    asm.ldr(9, 20, 56)  # beta2
+    asm.ldr_d_reg_lsl3(0, 9, 28)
+    asm.dup_2d_elem0(0, 0)
+    asm.bl("_exp_2d")
+    asm.orr_v16b(17, 0, 0)  # v17 = exp(+b2j)
+
+    asm.ldr_q_lit(18, c_one2)
+    asm.movi_v16b(19, 0)  # acc
+    asm.ldr(9, 20, 8)  # w_ptr
+    asm.ldr(10, 20, 120)  # q_ref
+    asm.add(11, 10, 22)  # mu_ref
+    asm.add(12, 11, 22)  # ey_ref
+    asm.lsr_imm(13, 21, 1)
+    cat_di = f"{fn_label}_cat_di"
+    asm.label(cat_di)
+    asm.ldr_q_post(0, 9, 16)  # w
+    asm.ldr_q_post(1, 10, 16)  # q_ref
+    asm.ldr_q_post(2, 11, 16)  # mu_ref
+    asm.ldr_q_post(3, 12, 16)  # ey_ref
+    asm.fmul_2d(1, 1, 16)  # q_j
+    asm.fmul_2d(2, 2, 17)  # mu_j
+    asm.fadd_2d(1, 18, 1)  # 1 + q_j
+    asm.fdiv_2d(2, 2, 1)  # ey_j
+    asm.fsub_2d(2, 2, 3)  # ey_j - ey_ref
+    asm.fmla_2d(19, 0, 2)
+    asm.subs_imm(13, 13, 1)
+    asm.b_cond("ne", cat_di)
+
+    asm.faddp_d(0, 19)
+    asm.ldr_d(1, SP, 0)  # w_tot
+    asm.fdiv_d(0, 0, 1)
+    asm.ldr(9, 20, 104)
+    asm.str_d_reg_lsl3(0, 9, 28)
+
+    asm.label(cat_d_next)
+    asm.add_imm(28, 28, 1)
+    asm.b(cat_d_loop)
+
+    asm.label(k_next)
     asm.add_imm(25, 25, 1)
     asm.b(k_loop)
 
     asm.label(done_lbl)
+    asm.ldr(28, SP, 8)
     asm.add_imm(SP, SP, 16)
+    asm.ldp_post(26, 27, SP, 16)
     asm.ldp_post(24, 25, SP, 16)
     asm.ldp_post(22, 23, SP, 16)
     asm.ldp_post(20, 21, SP, 16)

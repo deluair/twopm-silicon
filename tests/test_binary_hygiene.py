@@ -15,9 +15,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "dist" / "twopm_arm64"
 
 TEXT_EXTS = {".py", ".c", ".h", ".md", ".toml", ".json", ".sh"}
+# Strictly generic leak detectors (no personal literals, no self-exemption required)
 LEAK_RE = re.compile(
-    r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|@gmail\.com|"
-    r"\bdulalm[45]\b|\bmacmini\b|\bagentbox[23]?\b|\$HOME/dotfiles|~/dotfiles"
+    r"/(?:Users|home|Volumes)/[A-Za-z0-9_.-]+|"
+    r"[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud)\.com|"
+    r"(?:\$HOME|~)/\.?[A-Za-z0-9_.-]*dotfiles|"
+    r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b|"
+    r"\b192\.168\.\d+\.\d+\b"
 )
 
 
@@ -136,7 +140,7 @@ def test_pinned_manifest_hashes_lf_and_mutually_exclusive_flags() -> None:
             assert b"\r" not in raw, f"CRLF detected in {rel_path}"
 
 
-def test_fetch_data_fails_closed_on_corrupt_or_incomplete_manifest(tmp_path: pathlib.Path) -> None:
+def test_fetch_data_fails_closed_on_corrupt_or_extra_files(tmp_path: pathlib.Path) -> None:
     code = (
         "import pathlib, sys\n"
         f"sys.path.insert(0, {str(ROOT)!r})\n"
@@ -150,6 +154,18 @@ def test_fetch_data_fails_closed_on_corrupt_or_incomplete_manifest(tmp_path: pat
         "fd.MANIFEST_PATH = p2\n"
         "assert fd.verify_manifest() == 1\n"
         f"fd.MANIFEST_PATH = pathlib.Path({str(tmp_path / 'missing.json')!r})\n"
+        "assert fd.verify_manifest() == 1\n"
+        # Verify unexpected extra file inside data/ fails closed!
+        f"fake_root = pathlib.Path({str(tmp_path / 'fake_repo')!r})\n"
+        "(fake_root / 'data' / 'raw').mkdir(parents=True)\n"
+        "import shutil\n"
+        "shutil.copy(fd.ROOT / 'data' / 'manifest.json', fake_root / 'data' / 'manifest.json')\n"
+        "shutil.copy(fd.ROOT / 'data' / 'meps_2024_twopm.csv', fake_root / 'data' / 'meps_2024_twopm.csv')\n"
+        "shutil.copy(fd.ROOT / 'data' / 'raw' / 'h256dta.zip', fake_root / 'data' / 'raw' / 'h256dta.zip')\n"
+        "(fake_root / 'data' / 'rogue.csv').write_text('x\\n', encoding='utf-8')\n"
+        "fd.ROOT = fake_root\n"
+        "fd.DATA_DIR = fake_root / 'data'\n"
+        "fd.MANIFEST_PATH = fake_root / 'data' / 'manifest.json'\n"
         "assert fd.verify_manifest() == 1\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -176,7 +192,5 @@ def test_zero_personal_leaks_and_zero_github_workflows() -> None:
         for lineno, line in enumerate(text.splitlines(), start=1):
             m = LEAK_RE.search(line)
             if m:
-                if rel.as_posix() == "tests/test_binary_hygiene.py" and ("LEAK_RE" in line or 'r"' in line):
-                    continue
                 leaks.append(f"{rel}:{lineno}: {m.group(0)}")
-    assert len(leaks) == 0, f"Personal path/email/machine leaks detected: {leaks}"
+    assert len(leaks) == 0, f"Personal path/email/IP leaks detected: {leaks}"
