@@ -129,14 +129,17 @@ print(
 PY
 
 if [[ -x "$ROOT/.venv/bin/ruff" ]]; then
-  RUFF="$ROOT/.venv/bin/ruff"
+  "$ROOT/.venv/bin/ruff" check silicon scripts tests
+elif [[ -x "$(dirname "$PY")/ruff" ]]; then
+  "$(dirname "$PY")/ruff" check silicon scripts tests
 elif command -v ruff >/dev/null 2>&1; then
-  RUFF="$(command -v ruff)"
+  ruff check silicon scripts tests
+elif command -v uvx >/dev/null 2>&1; then
+  uvx ruff check silicon scripts tests
 else
-  echo "FAIL: ruff is required for Gate 5 lint verification but was not found" >&2
+  echo "FAIL: ruff (or uvx) is required for Gate 5 lint verification but was not found" >&2
   exit 1
 fi
-"$RUFF" check silicon scripts tests
 echo "  OK ruff check passed"
 
 echo ""
