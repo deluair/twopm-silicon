@@ -110,6 +110,9 @@ required_tokens = [
     f"{w5['median_ms']['neon_c']:,.2f} ms",
     f"{w5['median_ms']['scalar_c']:,.2f} ms",
     f"{w5['median_ms']['python']:,.2f} ms",
+    f"{w0['speedup_arm64_vs_neon_c']:.2f}×",
+    f"{w5['speedup_arm64_vs_neon_c']:.2f}×",
+    f"{bench['parity']['arm64_vs_neon_c']['overall_max_rel']:.2e}",
 ]
 missing = [tok for tok in required_tokens if tok not in readme]
 assert not missing, f"README.md out of sync with benchmark_results.json; missing tokens: {missing}"

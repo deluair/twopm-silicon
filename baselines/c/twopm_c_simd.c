@@ -1,11 +1,13 @@
 /*
  * twopm_c_simd.c — Matched Apple Silicon NEON-Intrinsics C baseline for twopm-silicon
- * Compiled with: clang -O3 -mcpu=native -Wall -Wextra -Werror
+ * Compiled with: clang -O3 -mcpu=native -Wall -Wextra -Werror (strict IEEE-754, no -ffast-math)
  *
- * Uses explicit 128-bit FP64 ARM NEON intrinsics (<arm_neon.h>) for:
+ * Uses explicit 128-bit FP64 ARM NEON intrinsics (<arm_neon.h>), restrict pointers,
+ * clean noinline O(N) kernel boundaries (preventing outer-IRLS register-pressure dup.2d spills),
+ * and matched 2x-unrolled multi-accumulator loops for:
  *   - Branch-free Cody-Waite + degree-12 Horner exp_2d (clamped to [-700, 700])
  *   - Branch-free subnormal-safe (2^54 scaling) sqrt(1/2)-centered degree-19 odd-Taylor ln_2d
- *   - 4-column-blocked NEON fmla.2d weighted X^T W X Fisher matrix accumulation
+ *   - 4-column-blocked 2x-unrolled NEON fmla.2d weighted X^T W X, X*beta, and X^T*r
  *   - Vectorized Logit IRLS, Gamma-Log IRLS, vectorized Park/Pregibon diagnostics,
  *     mutually-exclusive categorical AMEs & Stratified-PSU Rao-Wu B=500 bootstrap
  */
@@ -245,8 +247,9 @@ static void cholesky_solve(const double *L, const double *rhs, double *x, size_t
 }
 
 /* 4-column-blocked, 2x-unrolled NEON .2d X^T diag(wt) X */
-static void build_weighted_xtx_neon(const double *X_col, const double *wt, double *vx_tmp,
-                                    size_t N_even, size_t stride, size_t P, double *H) {
+static __attribute__((noinline)) void build_weighted_xtx_neon(
+    const double *restrict X_col, const double *restrict wt, double *restrict vx_tmp,
+    size_t N_even, size_t stride, size_t P, double *restrict H) {
     for (size_t a = 0; a < P; a++) {
         const double *xa = X_col + a * stride;
         size_t i = 0;
@@ -313,15 +316,29 @@ static void build_weighted_xtx_neon(const double *X_col, const double *wt, doubl
     }
 }
 
-static void compute_eta_neon(const double *X_col, size_t N_even, size_t stride, size_t P,
-                             const double *beta, double *eta_buf) {
+static __attribute__((noinline)) void compute_eta_neon(
+    const double *restrict X_col, size_t N_even, size_t stride, size_t P,
+    const double *restrict beta, double *restrict eta_buf) {
     size_t p = 0;
     if (P >= 4) {
         float64x2_t b0 = vdupq_n_f64(beta[0]), b1 = vdupq_n_f64(beta[1]);
         float64x2_t b2 = vdupq_n_f64(beta[2]), b3 = vdupq_n_f64(beta[3]);
         const double *x0 = X_col + 0 * stride, *x1 = X_col + 1 * stride;
         const double *x2 = X_col + 2 * stride, *x3 = X_col + 3 * stride;
-        for (size_t i = 0; i < N_even; i += 2) {
+        size_t i = 0;
+        for (; i + 4 <= N_even; i += 4) {
+            float64x2_t e0 = vmulq_f64(b0, vld1q_f64(x0 + i));
+            float64x2_t e1 = vmulq_f64(b0, vld1q_f64(x0 + i + 2));
+            e0 = vfmaq_f64(e0, b1, vld1q_f64(x1 + i));
+            e1 = vfmaq_f64(e1, b1, vld1q_f64(x1 + i + 2));
+            e0 = vfmaq_f64(e0, b2, vld1q_f64(x2 + i));
+            e1 = vfmaq_f64(e1, b2, vld1q_f64(x2 + i + 2));
+            e0 = vfmaq_f64(e0, b3, vld1q_f64(x3 + i));
+            e1 = vfmaq_f64(e1, b3, vld1q_f64(x3 + i + 2));
+            vst1q_f64(eta_buf + i, e0);
+            vst1q_f64(eta_buf + i + 2, e1);
+        }
+        for (; i < N_even; i += 2) {
             float64x2_t e = vmulq_f64(b0, vld1q_f64(x0 + i));
             e = vfmaq_f64(e, b1, vld1q_f64(x1 + i));
             e = vfmaq_f64(e, b2, vld1q_f64(x2 + i));
@@ -341,7 +358,22 @@ static void compute_eta_neon(const double *X_col, size_t N_even, size_t stride, 
         float64x2_t b2 = vdupq_n_f64(beta[p + 2]), b3 = vdupq_n_f64(beta[p + 3]);
         const double *x0 = X_col + (p + 0) * stride, *x1 = X_col + (p + 1) * stride;
         const double *x2 = X_col + (p + 2) * stride, *x3 = X_col + (p + 3) * stride;
-        for (size_t i = 0; i < N_even; i += 2) {
+        size_t i = 0;
+        for (; i + 4 <= N_even; i += 4) {
+            float64x2_t e0 = vld1q_f64(eta_buf + i);
+            float64x2_t e1 = vld1q_f64(eta_buf + i + 2);
+            e0 = vfmaq_f64(e0, b0, vld1q_f64(x0 + i));
+            e1 = vfmaq_f64(e1, b0, vld1q_f64(x0 + i + 2));
+            e0 = vfmaq_f64(e0, b1, vld1q_f64(x1 + i));
+            e1 = vfmaq_f64(e1, b1, vld1q_f64(x1 + i + 2));
+            e0 = vfmaq_f64(e0, b2, vld1q_f64(x2 + i));
+            e1 = vfmaq_f64(e1, b2, vld1q_f64(x2 + i + 2));
+            e0 = vfmaq_f64(e0, b3, vld1q_f64(x3 + i));
+            e1 = vfmaq_f64(e1, b3, vld1q_f64(x3 + i + 2));
+            vst1q_f64(eta_buf + i, e0);
+            vst1q_f64(eta_buf + i + 2, e1);
+        }
+        for (; i < N_even; i += 2) {
             float64x2_t e = vld1q_f64(eta_buf + i);
             e = vfmaq_f64(e, b0, vld1q_f64(x0 + i));
             e = vfmaq_f64(e, b1, vld1q_f64(x1 + i));
@@ -353,45 +385,72 @@ static void compute_eta_neon(const double *X_col, size_t N_even, size_t stride, 
     for (; p < P; p++) {
         float64x2_t bp = vdupq_n_f64(beta[p]);
         const double *xp = X_col + p * stride;
-        for (size_t i = 0; i < N_even; i += 2) {
+        size_t i = 0;
+        for (; i + 4 <= N_even; i += 4) {
+            vst1q_f64(eta_buf + i, vfmaq_f64(vld1q_f64(eta_buf + i), bp, vld1q_f64(xp + i)));
+            vst1q_f64(eta_buf + i + 2, vfmaq_f64(vld1q_f64(eta_buf + i + 2), bp, vld1q_f64(xp + i + 2)));
+        }
+        for (; i < N_even; i += 2) {
             vst1q_f64(eta_buf + i, vfmaq_f64(vld1q_f64(eta_buf + i), bp, vld1q_f64(xp + i)));
         }
     }
 }
 
-static void compute_grad_neon(const double *X_col, const double *r_buf, size_t N_even,
-                              size_t stride, size_t P, double *g) {
+static __attribute__((noinline)) void compute_grad_neon(
+    const double *restrict X_col, const double *restrict r_buf, size_t N_even,
+    size_t stride, size_t P, double *restrict g) {
     size_t p = 0;
     for (; p + 4 <= P; p += 4) {
         const double *x0 = X_col + (p + 0) * stride, *x1 = X_col + (p + 1) * stride;
         const double *x2 = X_col + (p + 2) * stride, *x3 = X_col + (p + 3) * stride;
-        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
-        float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
-        for (size_t i = 0; i < N_even; i += 2) {
-            float64x2_t ri = vld1q_f64(r_buf + i);
-            s0 = vfmaq_f64(s0, ri, vld1q_f64(x0 + i));
-            s1 = vfmaq_f64(s1, ri, vld1q_f64(x1 + i));
-            s2 = vfmaq_f64(s2, ri, vld1q_f64(x2 + i));
-            s3 = vfmaq_f64(s3, ri, vld1q_f64(x3 + i));
+        float64x2_t s0a = vdupq_n_f64(0.0), s0b = vdupq_n_f64(0.0);
+        float64x2_t s1a = vdupq_n_f64(0.0), s1b = vdupq_n_f64(0.0);
+        float64x2_t s2a = vdupq_n_f64(0.0), s2b = vdupq_n_f64(0.0);
+        float64x2_t s3a = vdupq_n_f64(0.0), s3b = vdupq_n_f64(0.0);
+        size_t i = 0;
+        for (; i + 4 <= N_even; i += 4) {
+            float64x2_t ra = vld1q_f64(r_buf + i);
+            float64x2_t rb = vld1q_f64(r_buf + i + 2);
+            s0a = vfmaq_f64(s0a, ra, vld1q_f64(x0 + i));
+            s0b = vfmaq_f64(s0b, rb, vld1q_f64(x0 + i + 2));
+            s1a = vfmaq_f64(s1a, ra, vld1q_f64(x1 + i));
+            s1b = vfmaq_f64(s1b, rb, vld1q_f64(x1 + i + 2));
+            s2a = vfmaq_f64(s2a, ra, vld1q_f64(x2 + i));
+            s2b = vfmaq_f64(s2b, rb, vld1q_f64(x2 + i + 2));
+            s3a = vfmaq_f64(s3a, ra, vld1q_f64(x3 + i));
+            s3b = vfmaq_f64(s3b, rb, vld1q_f64(x3 + i + 2));
         }
-        g[p + 0] = vaddvq_f64(s0);
-        g[p + 1] = vaddvq_f64(s1);
-        g[p + 2] = vaddvq_f64(s2);
-        g[p + 3] = vaddvq_f64(s3);
+        for (; i < N_even; i += 2) {
+            float64x2_t ri = vld1q_f64(r_buf + i);
+            s0a = vfmaq_f64(s0a, ri, vld1q_f64(x0 + i));
+            s1a = vfmaq_f64(s1a, ri, vld1q_f64(x1 + i));
+            s2a = vfmaq_f64(s2a, ri, vld1q_f64(x2 + i));
+            s3a = vfmaq_f64(s3a, ri, vld1q_f64(x3 + i));
+        }
+        g[p + 0] = vaddvq_f64(vaddq_f64(s0a, s0b));
+        g[p + 1] = vaddvq_f64(vaddq_f64(s1a, s1b));
+        g[p + 2] = vaddvq_f64(vaddq_f64(s2a, s2b));
+        g[p + 3] = vaddvq_f64(vaddq_f64(s3a, s3b));
     }
     for (; p < P; p++) {
         const double *xp = X_col + p * stride;
-        float64x2_t s0 = vdupq_n_f64(0.0);
-        for (size_t i = 0; i < N_even; i += 2) {
-            s0 = vfmaq_f64(s0, vld1q_f64(r_buf + i), vld1q_f64(xp + i));
+        float64x2_t s0a = vdupq_n_f64(0.0), s0b = vdupq_n_f64(0.0);
+        size_t i = 0;
+        for (; i + 4 <= N_even; i += 4) {
+            s0a = vfmaq_f64(s0a, vld1q_f64(r_buf + i), vld1q_f64(xp + i));
+            s0b = vfmaq_f64(s0b, vld1q_f64(r_buf + i + 2), vld1q_f64(xp + i + 2));
         }
-        g[p] = vaddvq_f64(s0);
+        for (; i < N_even; i += 2) {
+            s0a = vfmaq_f64(s0a, vld1q_f64(r_buf + i), vld1q_f64(xp + i));
+        }
+        g[p] = vaddvq_f64(vaddq_f64(s0a, s0b));
     }
 }
 
-static int eval_logit_ll_and_p_neon(const double *X_col, const double *d, const double *w,
-                                    size_t N_even, size_t stride, size_t P, const double *beta,
-                                    double *eta_buf, double *p_buf, double *ll_out) {
+static __attribute__((noinline)) int eval_logit_ll_and_p_neon(
+    const double *restrict X_col, const double *restrict d, const double *restrict w,
+    size_t N_even, size_t stride, size_t P, const double *restrict beta,
+    double *restrict eta_buf, double *restrict p_buf, double *restrict ll_out) {
     compute_eta_neon(X_col, N_even, stride, P, beta, eta_buf);
     const float64x2_t zero = vdupq_n_f64(0.0);
     const float64x2_t one = vdupq_n_f64(1.0);
@@ -420,10 +479,12 @@ static int eval_logit_ll_and_p_neon(const double *X_col, const double *d, const 
     return 1;
 }
 
-static int fit_logit_irls_neon(const double *X_col, const double *d, const double *w,
-                               size_t N_even, size_t stride, size_t P,
-                               double *beta, double *eta_buf, double *v_buf, double *r_buf,
-                               double *vx_tmp, double *ll_out, uint64_t *iters_out) {
+static int fit_logit_irls_neon(const double *restrict X_col, const double *restrict d,
+                               const double *restrict w, size_t N_even, size_t stride, size_t P,
+                               double *restrict beta, double *restrict eta_buf,
+                               double *restrict v_buf, double *restrict r_buf,
+                               double *restrict vx_tmp, double *restrict ll_out,
+                               uint64_t *restrict iters_out) {
     double cur_ll = 0.0;
     if (!eval_logit_ll_and_p_neon(X_col, d, w, N_even, stride, P, beta, eta_buf, v_buf, &cur_ll)) return 0;
 
@@ -477,37 +538,55 @@ static int fit_logit_irls_neon(const double *X_col, const double *d, const doubl
     return 0;
 }
 
-static int eval_gamma_dev_and_r_neon(const double *X_col, const double *y, const double *ln_y,
-                                     const double *w_pos, size_t N_even, size_t stride, size_t P,
-                                     const double *beta, double *eta_buf, double *r_buf, double *dev_out) {
+static __attribute__((noinline)) int eval_gamma_dev_and_r_neon(
+    const double *restrict X_col, const double *restrict y, const double *restrict ln_y,
+    const double *restrict w_pos, size_t N_even, size_t stride, size_t P,
+    const double *restrict beta, double *restrict eta_buf, double *restrict r_buf,
+    double *restrict dev_out) {
     compute_eta_neon(X_col, N_even, stride, P, beta, eta_buf);
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t lim = vdupq_n_f64(300.0);
-    float64x2_t acc = vdupq_n_f64(0.0);
+    float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = vdupq_n_f64(0.0);
     uint64x2_t bad = vdupq_n_u64(0);
-    for (size_t i = 0; i < N_even; i += 2) {
+    size_t i = 0;
+    for (; i + 4 <= N_even; i += 4) {
+        float64x2_t eta0 = vld1q_f64(eta_buf + i);
+        float64x2_t eta1 = vld1q_f64(eta_buf + i + 2);
+        bad = vorrq_u64(bad, vcgtq_f64(vabsq_f64(eta0), lim));
+        bad = vorrq_u64(bad, vcgtq_f64(vabsq_f64(eta1), lim));
+        float64x2_t inv_mu0 = neon_exp_2d(vnegq_f64(eta0));
+        float64x2_t inv_mu1 = neon_exp_2d(vnegq_f64(eta1));
+        float64x2_t wp0 = vld1q_f64(w_pos + i);
+        float64x2_t wp1 = vld1q_f64(w_pos + i + 2);
+        float64x2_t ym1_0 = vsubq_f64(vmulq_f64(vld1q_f64(y + i), inv_mu0), one);
+        float64x2_t ym1_1 = vsubq_f64(vmulq_f64(vld1q_f64(y + i + 2), inv_mu1), one);
+        vst1q_f64(r_buf + i, vmulq_f64(wp0, ym1_0));
+        vst1q_f64(r_buf + i + 2, vmulq_f64(wp1, ym1_1));
+        acc0 = vfmaq_f64(acc0, wp0, vsubq_f64(ym1_0, vsubq_f64(vld1q_f64(ln_y + i), eta0)));
+        acc1 = vfmaq_f64(acc1, wp1, vsubq_f64(ym1_1, vsubq_f64(vld1q_f64(ln_y + i + 2), eta1)));
+    }
+    for (; i < N_even; i += 2) {
         float64x2_t eta = vld1q_f64(eta_buf + i);
         bad = vorrq_u64(bad, vcgtq_f64(vabsq_f64(eta), lim));
         float64x2_t inv_mu = neon_exp_2d(vnegq_f64(eta));
-        float64x2_t yi = vld1q_f64(y + i);
-        float64x2_t lny = vld1q_f64(ln_y + i);
         float64x2_t wp = vld1q_f64(w_pos + i);
-        float64x2_t ym1 = vsubq_f64(vmulq_f64(yi, inv_mu), one);
+        float64x2_t ym1 = vsubq_f64(vmulq_f64(vld1q_f64(y + i), inv_mu), one);
         vst1q_f64(r_buf + i, vmulq_f64(wp, ym1));
-        float64x2_t term = vsubq_f64(ym1, vsubq_f64(lny, eta));
-        acc = vfmaq_f64(acc, wp, term);
+        acc0 = vfmaq_f64(acc0, wp, vsubq_f64(ym1, vsubq_f64(vld1q_f64(ln_y + i), eta)));
     }
     if ((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) != 0) return 0;
-    double dev = 2.0 * vaddvq_f64(acc);
+    double dev = 2.0 * vaddvq_f64(vaddq_f64(acc0, acc1));
     if (!is_finite_f64(dev)) return 0;
     *dev_out = dev;
     return 1;
 }
 
-static int fit_gamma_log_irls_neon(const double *X_col, const double *y, const double *ln_y,
-                                   const double *w_pos, size_t N_even, size_t stride, size_t P,
-                                   double *beta, double *eta_buf, double *r_buf,
-                                   double *vx_tmp, double *L_out, double *dev_out, uint64_t *iters_out) {
+static int fit_gamma_log_irls_neon(const double *restrict X_col, const double *restrict y,
+                                   const double *restrict ln_y, const double *restrict w_pos,
+                                   size_t N_even, size_t stride, size_t P, double *restrict beta,
+                                   double *restrict eta_buf, double *restrict r_buf,
+                                   double *restrict vx_tmp, double *restrict L_out,
+                                   double *restrict dev_out, uint64_t *restrict iters_out) {
     double H[P_MAX * P_MAX], L[P_MAX * P_MAX];
     build_weighted_xtx_neon(X_col, w_pos, vx_tmp, N_even, stride, P, H);
     if (!cholesky_factor(H, L, P)) return 0;
@@ -559,9 +638,10 @@ static int fit_gamma_log_irls_neon(const double *X_col, const double *y, const d
 }
 
 /* Vectorized NEON .2d Manning-Mullahy Modified Park Test (zero scalar libm log calls!) */
-static int compute_park_neon(const double *w_pos, const double *y, const double *mu2,
-                             const double *eta2, double *zy_buf, size_t N_even, int need_se,
-                             double *alpha_out, double *lambda_out, double *se_out) {
+static __attribute__((noinline)) int compute_park_neon(
+    const double *restrict w_pos, const double *restrict y, const double *restrict mu2,
+    const double *restrict eta2, double *restrict zy_buf, size_t N_even, int need_se,
+    double *restrict alpha_out, double *restrict lambda_out, double *restrict se_out) {
     const float64x2_t zero = vdupq_n_f64(0.0);
     const float64x2_t one = vdupq_n_f64(1.0);
     float64x2_t v_sw = zero, v_sx = zero, v_sy = zero, v_sxx = zero, v_sxy = zero, v_nok = zero;
@@ -634,12 +714,13 @@ static int compute_park_neon(const double *w_pos, const double *y, const double 
 }
 
 /* Vectorized NEON .2d AME kernel supporting continuous, standalone binary, and mutually exclusive categorical groups */
-static void compute_ames_neon(const double *X_col, const double *w, size_t N_even, size_t stride,
-                              size_t P, uint64_t bin_mask, const uint8_t *cat_group,
-                              const double *beta1, const double *beta2,
-                              const double *eta1, const double *eta2,
-                              double *q_buf, double *mu_buf, double *ey_buf,
-                              double *ref_buf_3n, double *ame_out) {
+static __attribute__((noinline)) void compute_ames_neon(
+    const double *restrict X_col, const double *restrict w, size_t N_even, size_t stride,
+    size_t P, uint64_t bin_mask, const uint8_t *restrict cat_group,
+    const double *restrict beta1, const double *restrict beta2,
+    const double *restrict eta1, const double *restrict eta2,
+    double *restrict q_buf, double *restrict mu_buf, double *restrict ey_buf,
+    double *restrict ref_buf_3n, double *restrict ame_out) {
     const float64x2_t one = vdupq_n_f64(1.0);
     const float64x2_t half = vdupq_n_f64(0.5);
     float64x2_t w_tot_v = vdupq_n_f64(0.0);
@@ -1122,7 +1203,7 @@ int main(int argc, char **argv) {
                     d_act[dst] = d_ind[src];
                     lny_act[dst] = ln_y[src];
                     w_act[dst] = wa;
-                    wpos_act[dst] = y_work[src] > 0.0 ? wa : 0.0;
+                    wpos_act[dst] = wa * d_ind[src];
                 }
                 for (size_t p = 0; p < P; p++) {
                     memcpy(X_act + p * N_pad + n_act, X_work + p * N_pad + rs, rc_g * sizeof(double));
